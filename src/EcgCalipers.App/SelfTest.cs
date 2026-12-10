@@ -1,0 +1,328 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using EcgCalipers.Core;
+
+namespace EcgCalipers.App;
+
+/// <summary>
+/// EcgCalipers.exe --selftest [seconds] [folder]
+///
+/// Opens a synthetic MUSE-style ECG (dotted fine grid), puts the overlay over it and works it hard:
+/// fast zoom checks, continuous caliper dragging, the tracing scrolling under it, and one zoom change.
+/// Checks calibration accuracy, see-through drawing, that the overlay stays out of its own captures,
+/// recalibration after the zoom change, UI responsiveness, and memory / GDI handle stability.
+/// Writes report.txt, metrics.csv and screenshots to the folder. Exit code 0 means every check passed.
+/// </summary>
+internal sealed class SelfTest
+{
+    public static SelfTest? Current { get; private set; }
+
+    private const int PatternW = 1000, PatternH = 720;
+    private static readonly GridSpec Spec = GridSpec.MuseDotted;
+
+    private readonly Application _app;
+    private readonly OverlayWindow _overlay;
+    private readonly int _seconds;
+    private readonly string _dir;
+    private readonly List<string> _failures = new();
+    private readonly List<string> _passes = new();
+    private readonly StringBuilder _csv = new("seconds,private_mb,working_set_mb,managed_mb,gdi,user,handles,detections,skipped_unchanged,detect_ms,confidence,pts_per_1000ms,max_ui_delay_ms\n");
+
+    private Window? _patternWindow;
+    private Image? _patternImage;
+    private double _scale = 1;        // display scaling (physical px per DIP)
+    private double _box;              // current large box in physical px
+    private byte[]? _patternPixels;
+    private int _patternShift;
+
+    public SelfTest(Application app, OverlayWindow overlay, int seconds, string dir)
+    {
+        _app = app;
+        _overlay = overlay;
+        _seconds = Math.Max(20, seconds);
+        _dir = Path.GetFullPath(dir);
+        Directory.CreateDirectory(_dir);
+        Current = this;
+    }
+
+    public void Start()
+    {
+        _overlay.PollInterval = TimeSpan.FromMilliseconds(250); // 6x the normal rate, to stress it
+        _patternWindow = new Window
+        {
+            Title = "Self-test ECG",
+            WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize,
+            ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = 0,
+            Top = 0,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            Background = Brushes.White,
+        };
+        _patternImage = new Image { Stretch = Stretch.None };
+        _patternWindow.Content = _patternImage;
+        _patternWindow.SourceInitialized += (_, _) =>
+        {
+            _scale = VisualTreeHelper.GetDpi(_patternWindow).DpiScaleX;
+            ShowPattern(23.7);
+        };
+        _patternWindow.Show();
+
+        _overlay.ContentRendered += async (_, _) =>
+        {
+            try { await RunAsync(); }
+            catch (Exception ex) { Fail("self-test crashed: " + ex); }
+            finally { Finish(); }
+        };
+    }
+
+    public void Fail(string message) => _failures.Add(message);
+
+    private void Check(bool ok, string what)
+    {
+        if (ok) _passes.Add(what); else _failures.Add(what);
+    }
+
+    /// <summary>Renders the test ECG at a given large-box size in physical pixels (a "zoom level").</summary>
+    private readonly Dictionary<(double box, int shift), (byte[] pixels, BitmapSource bmp)> _patterns = new();
+
+    private void ShowPattern(double box)
+    {
+        _box = box;
+        if (!_patterns.TryGetValue((box, _patternShift), out var p))
+        {
+            var pixels = TestPattern.Render(PatternW, PatternH, box, 7.3 + _patternShift, 4.1, Spec, new Random(5));
+            var bmp = BitmapSource.Create(PatternW, PatternH, 96 * _scale, 96 * _scale, PixelFormats.Bgr32, null, pixels, PatternW * 4);
+            bmp.Freeze();
+            p = _patterns[(box, _patternShift)] = (pixels, bmp);
+        }
+        _patternPixels = p.pixels;
+        _patternImage!.Source = p.bmp;
+    }
+
+    /// <summary>Renders every pattern the run will need up front, so the timing checks measure the app, not the test.</summary>
+    private void PrerenderPatterns()
+    {
+        int keep = _patternShift;
+        double keepBox = _box;
+        foreach (double box in new[] { keepBox, keepBox * 1.25 })
+            foreach (int shift in new[] { 0, 3, 6 })
+            {
+                _patternShift = shift;
+                ShowPattern(box);
+            }
+        _patternShift = keep;
+        ShowPattern(keepBox);
+    }
+
+    private double ExpectedPts => 5 * _box / _scale;
+
+    private async Task RunAsync()
+    {
+        Log($"Display scaling {_scale:0.##}, overlay mode {CrashLog.DisplayMode}, excluded from capture: {_overlay.ExcludedFromCapture}");
+        PrerenderPatterns();
+        await Task.Delay(1200);
+        await _overlay.RedetectAsync();
+        await WaitUntil(() => _overlay.CurrentCalibration.HasTime, TimeSpan.FromSeconds(15));
+
+        // 1. Calibration accuracy on the dotted MUSE-style grid.
+        var cal = _overlay.CurrentCalibration;
+        double err = cal.HasTime ? (cal.UnitsPer1000Ms - ExpectedPts) / ExpectedPts * 100 : double.NaN;
+        Check(cal.HasTime && Math.Abs(err) < 1,
+            $"Calibration: {cal.UnitsPer1000Ms:0.0} pts = 1000 msec, expected {ExpectedPts:0.0} (error {err:+0.00;-0.00}%)");
+
+        // 2. The detector's own capture must not contain the overlay.
+        await Task.Delay(700);
+        if (_overlay.LastFrame is { } frame)
+        {
+            Save(frame.Bgra, frame.Width, frame.Height, "detector_view.png");
+            int blue = CountCaliperBlue(frame.Bgra);
+            Check(blue < 20, $"Overlay excluded from its own screen capture ({blue} caliper-coloured pixels in detector view)");
+        }
+        else Fail("No detector frame captured");
+
+        // 3. See-through: with exclusion lifted, a screenshot should show the calipers AND the tracing through the window.
+        await CheckSeeThroughAsync();
+
+        // 4. Stress: drag calipers continuously, scroll the tracing, change zoom once, watch memory/handles/responsiveness.
+        var caliper = _overlay.Layer.Calipers.FirstOrDefault();
+        double baseSpan = caliper?.Span ?? 0;
+        var clock = Stopwatch.StartNew();
+        double nextSample = 0, nextScroll = 2, zoomAt = -1, recalAfter = -1, maxDelay = 0, maxDelayAfterWarmup = 0;
+        double? privateAtQuarter = null;
+        int gdiAtQuarter = -1;
+        using var proc = Process.GetCurrentProcess();
+
+        while (clock.Elapsed.TotalSeconds < _seconds)
+        {
+            var before = clock.Elapsed.TotalMilliseconds;
+            await Task.Delay(50);
+            double delay = clock.Elapsed.TotalMilliseconds - before - 50;
+            maxDelay = Math.Max(maxDelay, delay);
+            double t = clock.Elapsed.TotalSeconds;
+            if (t > 5) maxDelayAfterWarmup = Math.Max(maxDelayAfterWarmup, delay);
+
+            if (caliper is not null)
+            {
+                caliper.Bar2 = caliper.Bar1 + baseSpan + 25 * Math.Sin(t * 3);
+                caliper.Cross += Math.Sin(t * 5) * 0.5;
+                _overlay.Layer.RaiseChanged();
+            }
+
+            if (t >= nextScroll && zoomAt < 0) // scroll the tracing a little so detection really re-runs
+            {
+                nextScroll += 2;
+                _patternShift = (_patternShift + 3) % 9;
+                ShowPattern(_box);
+            }
+
+            if (zoomAt < 0 && t >= 0.4 * _seconds)
+            {
+                zoomAt = t;
+                ShowPattern(_box * 1.25);
+                Log($"Zoom changed at {t:0.0}s: large box now {_box:0.00} px");
+            }
+            if (zoomAt >= 0 && recalAfter < 0 && _overlay.CurrentCalibration.HasTime
+                && Math.Abs(_overlay.CurrentCalibration.UnitsPer1000Ms - ExpectedPts) / ExpectedPts < 0.01)
+                recalAfter = t - zoomAt;
+
+            if (t >= nextSample)
+            {
+                nextSample += 1;
+                proc.Refresh();
+                uint gdi = NativeMethods.GetGuiResources(proc.Handle, NativeMethods.GR_GDIOBJECTS);
+                uint user = NativeMethods.GetGuiResources(proc.Handle, NativeMethods.GR_USEROBJECTS);
+                double privateMb = proc.PrivateMemorySize64 / 1048576.0;
+                if (privateAtQuarter is null && t >= 0.25 * _seconds) { privateAtQuarter = privateMb; gdiAtQuarter = (int)gdi; }
+                var r = _overlay.LastResult;
+                _csv.Append(string.Create(CultureInfo.InvariantCulture,
+                    $"{t:0},{privateMb:0.0},{proc.WorkingSet64 / 1048576.0:0.0},{GC.GetTotalMemory(false) / 1048576.0:0.0},{gdi},{user},{proc.HandleCount}," +
+                    $"{_overlay.Detections},{_overlay.SkippedUnchanged},{_overlay.LastDetectMs:0.0},{r?.Confidence ?? 0:0.00}," +
+                    $"{_overlay.CurrentCalibration.UnitsPer1000Ms:0.00},{maxDelay:0}\n"));
+                maxDelay = 0;
+            }
+        }
+
+        // 5. Results of the stress run.
+        Check(recalAfter >= 0 && recalAfter < 5,
+            recalAfter >= 0 ? $"Recalibrated after zoom change in {recalAfter:0.0} s (now {_overlay.CurrentCalibration.UnitsPer1000Ms:0.0}, expected {ExpectedPts:0.0})"
+                            : $"Did not recalibrate after zoom change (shows {_overlay.CurrentCalibration.UnitsPer1000Ms:0.0}, expected {ExpectedPts:0.0})");
+
+        proc.Refresh();
+        double privateEnd = proc.PrivateMemorySize64 / 1048576.0;
+        int gdiEnd = (int)NativeMethods.GetGuiResources(proc.Handle, NativeMethods.GR_GDIOBJECTS);
+        double growth = privateEnd - (privateAtQuarter ?? privateEnd);
+        Check(growth < 60, $"Memory stable: private bytes {privateAtQuarter:0} MB → {privateEnd:0} MB (growth {growth:+0;-0} MB)");
+        Check(gdiAtQuarter < 0 || gdiEnd - gdiAtQuarter < 25, $"GDI handles stable: {gdiAtQuarter} → {gdiEnd}");
+        Check(maxDelayAfterWarmup < 1000, $"UI stayed responsive: worst stall {maxDelayAfterWarmup:0} ms during dragging (limit 1000)");
+        Log($"Detections run: {_overlay.Detections}, skipped as unchanged: {_overlay.SkippedUnchanged}, last detection took {_overlay.LastDetectMs:0} ms");
+    }
+
+    private async Task CheckSeeThroughAsync()
+    {
+        bool wasExcluded = _overlay.ExcludedFromCapture;
+        _overlay.SetCaptureExclusion(false);
+        await Task.Delay(400);
+        int w = PatternW, h = PatternH; // the pattern is drawn 1:1 in physical pixels at the screen origin
+        var shot = await Task.Run(() => ScreenCapture.Capture(0, 0, w, h));
+        if (wasExcluded) _overlay.SetCaptureExclusion(true);
+        if (shot is null) { Fail("Screenshot failed"); return; }
+        Save(shot.Bgra, shot.Width, shot.Height, "screen_with_overlay.png");
+
+        int blue = CountCaliperBlue(shot.Bgra);
+        Check(blue > 200, $"Overlay visible on screen ({blue} caliper-coloured pixels)");
+
+        // Compare the overlay's caliper area with the tracing underneath; skip calipers, labels, ticks and the banner.
+        var origin = _overlay.Layer.PointToScreen(new Point(0, 0));
+        int x0 = (int)origin.X + 14, y0 = (int)origin.Y + 14;
+        int x1 = (int)(origin.X + _overlay.Layer.ActualWidth * _scale) - 14;
+        int y1 = (int)(origin.Y + _overlay.Layer.ActualHeight * _scale) - 80;
+        int samples = 0, match = 0, black = 0;
+        for (int y = Math.Max(0, y0); y < Math.Min(h, y1); y += 3)
+            for (int x = Math.Max(0, x0); x < Math.Min(w, x1); x += 3)
+            {
+                if (NearBlue(shot.Bgra, w, h, x, y, 6)) continue;
+                int i = (y * w + x) * 4;
+                samples++;
+                int d = Math.Max(Math.Abs(shot.Bgra[i] - _patternPixels![i]),
+                        Math.Max(Math.Abs(shot.Bgra[i + 1] - _patternPixels[i + 1]), Math.Abs(shot.Bgra[i + 2] - _patternPixels[i + 2])));
+                if (d <= 40) match++;
+                if (shot.Bgra[i] < 30 && shot.Bgra[i + 1] < 30 && shot.Bgra[i + 2] < 30) black++;
+            }
+        double pct = samples > 0 ? 100.0 * match / samples : 0;
+        Check(samples > 1000 && pct >= 90,
+            $"See-through: {pct:0.0}% of the overlay area shows the tracing underneath ({samples} samples, {100.0 * black / Math.Max(1, samples):0.0}% black)");
+    }
+
+    private static bool IsCaliperBlue(byte[] p, int i) =>
+        p[i + 2] < 90 && Math.Abs(p[i + 1] - 0x65) < 50 && p[i] > 140; // #1565C0 and its anti-aliased edges
+
+    private static int CountCaliperBlue(byte[] p)
+    {
+        int n = 0;
+        for (int i = 0; i < p.Length; i += 4) if (IsCaliperBlue(p, i)) n++;
+        return n;
+    }
+
+    private static bool NearBlue(byte[] p, int w, int h, int x, int y, int r)
+    {
+        for (int yy = Math.Max(0, y - r); yy <= Math.Min(h - 1, y + r); yy++)
+            for (int xx = Math.Max(0, x - r); xx <= Math.Min(w - 1, x + r); xx++)
+            {
+                int i = (yy * w + xx) * 4;
+                if (IsCaliperBlue(p, i)) return true;
+                // label boxes and the toolbar: white or dark panels that aren't part of the grey tracing
+                if (p[i] > 30 && p[i] < 70 && p[i + 1] > 40 && p[i + 1] < 60 && p[i + 2] > 30 && p[i + 2] < 50) return true;
+            }
+        return false;
+    }
+
+    private async Task WaitUntil(Func<bool> condition, TimeSpan timeout)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!condition() && sw.Elapsed < timeout) await Task.Delay(100);
+    }
+
+    private void Save(byte[] bgra, int w, int h, string name)
+    {
+        try
+        {
+            var bmp = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgr32, null, bgra, w * 4);
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(bmp));
+            using var f = File.Create(Path.Combine(_dir, name));
+            enc.Save(f);
+        }
+        catch (Exception ex) { Log($"Couldn't save {name}: {ex.Message}"); }
+    }
+
+    private readonly StringBuilder _log = new();
+    private void Log(string s) => _log.AppendLine(s);
+
+    private void Finish()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"ECG Calipers self-test: {(_failures.Count == 0 ? "PASSED" : "FAILED")}  ({_seconds} s, {CrashLog.DisplayMode})");
+        sb.AppendLine(CrashLog.Environment());
+        sb.AppendLine();
+        foreach (var p in _passes) sb.AppendLine("PASS  " + p);
+        foreach (var f in _failures) sb.AppendLine("FAIL  " + f);
+        sb.AppendLine();
+        sb.Append(_log);
+        try
+        {
+            File.WriteAllText(Path.Combine(_dir, "report.txt"), sb.ToString());
+            File.WriteAllText(Path.Combine(_dir, "metrics.csv"), _csv.ToString());
+            if (File.Exists(CrashLog.PathName)) File.Copy(CrashLog.PathName, Path.Combine(_dir, "error.log"), true);
+        }
+        catch { }
+        _app.Shutdown(_failures.Count == 0 ? 0 : 1);
+    }
+}

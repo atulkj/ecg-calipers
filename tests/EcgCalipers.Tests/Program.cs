@@ -63,10 +63,13 @@ var cases = new (string name, double box, GridSpec spec)[]
     ("heavy lines only (fine invisible) 31.7 px", 31.7, GridSpec.Pink with { FineVisible = false }),
     ("blurred + noisy 22.3 px", 22.3, GridSpec.Pink with { Blur = 1, Noise = 12 }),
     ("dark background, green grid 36.2 px", 36.2, GridSpec.DarkGreen),
+    ("MUSE-style dotted fine grid 18.9 px", 18.9, GridSpec.MuseDotted),
+    ("MUSE-style dotted fine grid 23.6 px (125%)", 23.6, GridSpec.MuseDotted),
+    ("MUSE-style dotted fine grid 37.8 px (zoomed)", 37.8, GridSpec.MuseDotted),
 };
 foreach (var (name, box, spec) in cases)
 {
-    var img = Synthetic.Render(1400, 800, box, rng.NextDouble() * box, rng.NextDouble() * box, spec, rng);
+    var img = TestPattern.Render(1400, 800, box, rng.NextDouble() * box, rng.NextDouble() * box, spec, rng);
     var res = GridDetector.Detect(img, 1400, 800, 1400 * 4);
     if (args.Contains("--verbose")) Console.WriteLine(GridDetectorDiagnostics.Explain(img, 1400, 800, 1400 * 4));
     double err = res.Found ? (res.LargeBoxX - box) / box * 100 : double.NaN;
@@ -77,7 +80,7 @@ foreach (var (name, box, spec) in cases)
 // Phase: tick marks must sit on the heavy lines.
 {
     double box = 29.4, phx = 7.3, phy = 11.9;
-    var img = Synthetic.Render(1200, 700, box, phx, phy, GridSpec.Pink, rng);
+    var img = TestPattern.Render(1200, 700, box, phx, phy, GridSpec.Pink, rng);
     var res = GridDetector.Detect(img, 1200, 700, 1200 * 4);
     double dx = Math.Abs(res.PhaseX - phx), dy = Math.Abs(res.PhaseY - phy);
     dx = Math.Min(dx, box - dx); dy = Math.Min(dy, box - dy);
@@ -91,7 +94,7 @@ foreach (var (name, box, spec) in cases)
     var noise = new byte[800 * 500 * 4];
     rng.NextBytes(noise);
     Check("Random noise is rejected", !GridDetector.Detect(noise, 800, 500, 3200).IsConfident());
-    var tiny = Synthetic.Render(30, 30, 10, 0, 0, GridSpec.Pink, rng);
+    var tiny = TestPattern.Render(30, 30, 10, 0, 0, GridSpec.Pink, rng);
     Check("Tiny window is rejected", !GridDetector.Detect(tiny, 30, 30, 120).IsConfident());
 }
 
@@ -124,114 +127,4 @@ static string? FindUp(string dir)
         d = d.Parent;
     }
     return null;
-}
-
-record GridSpec(
-    (byte r, byte g, byte b) Paper, (byte r, byte g, byte b) Heavy, (byte r, byte g, byte b) Fine,
-    double HeavyWidth = 1.2, double FineWidth = 0.8, bool FineVisible = true, int Blur = 0, int Noise = 0)
-{
-    public static GridSpec Pink => new((255, 255, 255), (255, 173, 173), (245, 222, 214));
-    public static GridSpec Green => new((255, 255, 255), (60, 170, 80), (190, 230, 195));
-    public static GridSpec Grey => new((255, 255, 255), (150, 150, 150), (210, 210, 210));
-    public static GridSpec DarkGreen => new((10, 10, 10), (0, 150, 60), (0, 70, 30));
-}
-
-static class Synthetic
-{
-    /// <summary>Anti-aliased ECG grid with fractional spacing plus a black trace, as BGRA.</summary>
-    public static byte[] Render(int w, int h, double box, double phx, double phy, GridSpec s, Random rng)
-    {
-        double[] ColAlpha(int len, double phase, out bool[] heavy)
-        {
-            var a = new double[len];
-            heavy = new bool[len];
-            double small = box / 5;
-            for (int k = (int)Math.Floor(-phase / small) - 1; k * small + phase < len + 2; k++)
-            {
-                double c = phase + k * small;
-                bool hv = ((k % 5) + 5) % 5 == 0;
-                if (!hv && !s.FineVisible) continue;
-                double half = (hv ? s.HeavyWidth : s.FineWidth) / 2;
-                for (int x = (int)Math.Floor(c - half); x <= (int)Math.Ceiling(c + half); x++)
-                {
-                    if (x < 0 || x >= len) continue;
-                    double cov = Math.Max(0, Math.Min(x + 1, c + half) - Math.Max(x, c - half));
-                    double v = Math.Min(1, cov);
-                    if (hv) { if (v > 0.05) heavy[x] = true; a[x] = Math.Max(a[x], v * 2); }
-                    else a[x] = Math.Max(a[x], v);
-                }
-            }
-            return a;
-        }
-        var ax = ColAlpha(w, phx, out var hx);
-        var ay = ColAlpha(h, phy, out var hy);
-        var img = new byte[w * h * 4];
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-            {
-                // alpha > 1 encodes heavy line coverage
-                double vx = ax[x], vy = ay[y];
-                bool heavyX = vx > 1 || hx[x] && vx > 0.5, heavyY = vy > 1 || hy[y] && vy > 0.5;
-                var col = s.Paper;
-                double cov;
-                (byte r, byte g, byte b) lineCol;
-                if (vx >= 1 || vy >= 1 || heavyX || heavyY)
-                {
-                    lineCol = (heavyX || heavyY) ? s.Heavy : s.Fine;
-                    cov = Math.Min(1, Math.Max(vx > 1 ? vx / 2 : vx, vy > 1 ? vy / 2 : vy));
-                }
-                else { lineCol = s.Fine; cov = Math.Max(vx, vy); }
-                int i = (y * w + x) * 4;
-                img[i + 2] = Mix(col.r, lineCol.r, cov);
-                img[i + 1] = Mix(col.g, lineCol.g, cov);
-                img[i + 0] = Mix(col.b, lineCol.b, cov);
-                img[i + 3] = 255;
-            }
-
-        // ECG-like trace in three rows: baseline with a QRS spike every ~0.8 s.
-        double pxPerMs = box / 200;
-        for (int row = 1; row <= 3; row++)
-        {
-            double baseY = h * row / 4.0;
-            int prevY = (int)baseY;
-            for (int x = 0; x < w; x++)
-            {
-                double tms = x / pxPerMs % 800;
-                double v = tms < 40 ? Math.Sin(tms / 40 * Math.PI) * 2.2 * box
-                         : tms > 250 && tms < 400 ? Math.Sin((tms - 250) / 150 * Math.PI) * 0.4 * box : 0;
-                int yy = (int)(baseY - v);
-                for (int y = Math.Min(prevY, yy); y <= Math.Max(prevY, yy); y++)
-                    if (y >= 0 && y < h) { int i = (y * w + x) * 4; img[i] = img[i + 1] = img[i + 2] = 0; }
-                prevY = yy;
-            }
-        }
-
-        if (s.Blur > 0) img = BoxBlur(img, w, h, s.Blur);
-        if (s.Noise > 0)
-            for (int i = 0; i < img.Length; i++)
-                if (i % 4 != 3) img[i] = (byte)Math.Clamp(img[i] + rng.Next(-s.Noise, s.Noise + 1), 0, 255);
-        return img;
-    }
-
-    static byte Mix(byte a, byte b, double t) => (byte)Math.Round(a + (b - a) * Math.Clamp(t, 0, 1));
-
-    static byte[] BoxBlur(byte[] src, int w, int h, int r)
-    {
-        var dst = new byte[src.Length];
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-                for (int c = 0; c < 4; c++)
-                {
-                    int sum = 0, cnt = 0;
-                    for (int dy = -r; dy <= r; dy++)
-                        for (int dx = -r; dx <= r; dx++)
-                        {
-                            int xx = x + dx, yy = y + dy;
-                            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-                            sum += src[(yy * w + xx) * 4 + c]; cnt++;
-                        }
-                    dst[(y * w + x) * 4 + c] = (byte)(sum / cnt);
-                }
-        return dst;
-    }
 }

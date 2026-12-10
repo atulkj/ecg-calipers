@@ -67,7 +67,7 @@ public sealed class QtcPanel : Border
             _rr.Text = _hr.Text = _qt.Text = "–";
             _headName.Text = "Not calibrated";
             _headValue.Text = "–";
-            _others.Children.Clear();
+            _others.Visibility = Visibility.Collapsed;
             return;
         }
         _rr.Text = r.Beats > 1 ? $"{r.RrMs:0} ms (×{r.Beats})" : $"{r.RrMs:0} ms";
@@ -75,19 +75,35 @@ public sealed class QtcPanel : Border
         _qt.Text = $"{r.QtMs:0} ms";
         _headName.Text = $"{Qtc.Abbrev(preferred)} ({preferred})";
         _headValue.Text = $"{r.Get(preferred):0}";
-        _others.Children.Clear();
-        foreach (var f in Enum.GetValues<QtcFormula>().Where(f => f != preferred))
+        var others = Enum.GetValues<QtcFormula>().Where(f => f != preferred).ToList();
+        EnsureOtherRows(others.Count);
+        for (int i = 0; i < others.Count; i++)
         {
-            var row = new DockPanel();
-            var v = new TextBlock { Text = $"{r.Get(f):0}", Foreground = Ink, FontWeight = FontWeights.SemiBold };
-            DockPanel.SetDock(v, Dock.Right);
-            row.Children.Add(v);
-            row.Children.Add(new TextBlock { Text = f.ToString(), Foreground = Muted });
-            _others.Children.Add(row);
+            _otherNames[i].Text = others[i].ToString();
+            _otherValues[i].Text = $"{r.Get(others[i]):0}";
         }
+        _others.Visibility = Visibility.Visible;
         _beatsHint.Text = r.Beats > 1
             ? $"RR caliper spans {r.Beats} beats; RR is the mean. Press 1 for a single beat."
             : "Irregular rhythm? Stretch RR over several beats and press 2–9.";
+    }
+
+    private readonly List<TextBlock> _otherNames = new(), _otherValues = new();
+
+    private void EnsureOtherRows(int n)
+    {
+        while (_otherNames.Count < n)
+        {
+            var row = new DockPanel();
+            var v = new TextBlock { Foreground = Ink, FontWeight = FontWeights.SemiBold };
+            var name = new TextBlock { Foreground = Muted };
+            DockPanel.SetDock(v, Dock.Right);
+            row.Children.Add(v);
+            row.Children.Add(name);
+            _others.Children.Add(row);
+            _otherNames.Add(name);
+            _otherValues.Add(v);
+        }
     }
 
     // Drag the panel out of the way of the tracing.

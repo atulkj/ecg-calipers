@@ -1,23 +1,68 @@
 using System.Windows;
+using System.Windows.Threading;
 
 namespace EcgCalipers.App;
 
 public static class Program
 {
+    /// <summary>
+    ///   EcgCalipers.exe                         normal use
+    ///   EcgCalipers.exe --compat                old-style layered window (only if the default misbehaves)
+    ///   EcgCalipers.exe --selftest [sec] [dir]  open over a test ECG, stress it, write a report (used by the build)
+    /// </summary>
     [STAThread]
-    public static void Main()
+    public static int Main(string[] args)
     {
-        // One instance only: a second launch just exits (the global hotkey brings the first one back).
-        using var mutex = new Mutex(true, "EcgCalipers.SingleInstance", out bool first);
-        if (!first) return;
+        bool selfTest = args.Contains("--selftest");
+        int seconds = 90;
+        string outDir = "selftest";
+        if (selfTest)
+        {
+            var rest = args.SkipWhile(a => a != "--selftest").Skip(1).Where(a => !a.StartsWith("--")).ToList();
+            if (rest.Count > 0 && int.TryParse(rest[0], out int s)) seconds = s;
+            if (rest.Count > 1) outDir = rest[1];
+        }
+
+        // One instance only: a second launch just exits (Ctrl+Alt+E brings the first one back).
+        using var mutex = selfTest ? null : new Mutex(true, "EcgCalipers.SingleInstance", out _);
+        if (mutex is not null && !mutex.WaitOne(0)) return 0;
+
+        var settings = selfTest ? new AppSettings { Left = 120, Top = 90, Width = 760, Height = 500 } : AppSettings.Load();
+        bool compat = args.Contains("--compat") || args.Contains("--layered") || (!selfTest && settings.CompatibilityMode);
+        CrashLog.DisplayMode = compat ? "compatibility mode" : "standard";
 
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-        app.DispatcherUnhandledException += (_, e) =>
+        app.DispatcherUnhandledException += (_, e) => OnUiException(app, e, selfTest);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => CrashLog.Write(e.ExceptionObject as Exception, "unhandled");
+        TaskScheduler.UnobservedTaskException += (_, e) => { CrashLog.Write(e.Exception, "background task"); e.SetObserved(); };
+
+        var window = new OverlayWindow(settings, persistSettings: !selfTest, compatibilityMode: compat);
+        if (selfTest)
         {
-            MessageBox.Show(e.Exception.Message, "ECG Calipers", MessageBoxButton.OK, MessageBoxImage.Warning);
-            e.Handled = true;
-        };
-        var window = new OverlayWindow();
-        app.Run(window);
+            var test = new SelfTest(app, window, seconds, outDir);
+            test.Start();
+        }
+        return app.Run(window);
+    }
+
+    private static void OnUiException(Application app, DispatcherUnhandledExceptionEventArgs e, bool selfTest)
+    {
+        e.Handled = true;
+        bool fatal = CrashLog.IsFatal(e.Exception);
+        string log = CrashLog.Write(e.Exception, fatal ? "fatal UI error" : "UI error");
+        if (selfTest)
+        {
+            SelfTest.Current?.Fail($"{e.Exception.GetType().Name}: {e.Exception.Message}");
+            if (fatal) app.Shutdown(3);
+            return;
+        }
+        string text = fatal
+            ? "ECG Calipers hit a display error and needs to close. Please reopen it.\n\n"
+            : "ECG Calipers hit an error:\n\n";
+        text += $"{e.Exception.GetType().Name}: {e.Exception.Message}\n\n" +
+                $"Details were saved to:\n{log}\n(technical details only, no patient data). Please send that file.";
+        try { MessageBox.Show(text, "ECG Calipers", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        catch { /* the UI may be unusable after a render failure */ }
+        if (fatal) app.Shutdown(1);
     }
 }
