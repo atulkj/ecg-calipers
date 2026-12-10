@@ -29,8 +29,9 @@ public static class Program
         catch (AbandonedMutexException) { /* the previous copy died without releasing it: we own it now */ }
 
         var settings = selfTest ? new AppSettings { Left = 120, Top = 90, Width = 760, Height = 500 } : AppSettings.Load();
-        // Software rendering everywhere: GPU rendering of see-through windows is a documented cause of WPF
-        // "Insufficient memory" render failures, and this app draws very little.
+        // Software rendering everywhere: this app draws very little, and it keeps see-through windows off the
+        // GPU path that WPF documents as fragile. (It was not the cause of the early out-of-memory crashes;
+        // that was an unbounded loop in the grid detector.)
         System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
 
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
@@ -67,7 +68,7 @@ public static class Program
         bool copied = false;
         try { Clipboard.SetText($"{CrashLog.Describe()}\n{e.Exception}"); copied = true; } catch { }
 
-        string text = (fatal ? "ECG Calipers hit a display error and will restart.\n\n" : "ECG Calipers hit an error:\n\n")
+        string text = (fatal ? "ECG Calipers hit a serious error and will restart.\n\n" : "ECG Calipers hit an error:\n\n")
             + $"{e.Exception.GetType().Name}: {e.Exception.Message}\n{where}\n\n"
             + (copied ? "The full details are on the clipboard: paste them to whoever supports this app.\n" : "")
             + $"They are also saved to {log}\n(technical details only, no patient data).";

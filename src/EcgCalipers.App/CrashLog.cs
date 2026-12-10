@@ -38,7 +38,7 @@ internal static class CrashLog
                $"GDI {gdi}, USER {user}, handles {p.HandleCount}";
     }
 
-    /// <summary>WPF reports render-thread failures (GPU/GDI resources) as OutOfMemoryException; the window can't recover.</summary>
+    /// <summary>Errors the window can't recover from: out of memory, or a WPF render-thread failure.</summary>
     public static bool IsFatal(Exception ex) =>
         ex is OutOfMemoryException || ex.StackTrace?.Contains("System.Windows.Media.Composition") == true
         || ex is System.Runtime.InteropServices.COMException { HResult: unchecked((int)0x88980406) }; // UCEERR_RENDERTHREADFAILURE

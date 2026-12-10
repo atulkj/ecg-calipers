@@ -96,7 +96,7 @@ public sealed class PulseDetector
                 }
             }
         }
-        if (runs.Count < 2 || runs.Count > 20000) return PulseCheck.None;
+        if (runs.Count < 2 || runs.Count > 6000) return PulseCheck.None; // far too many strokes to be an ECG
 
         // A stroke shows up in 2-4 adjacent columns: keep the strongest of each cluster.
         runs.Sort((a, b) => b.Mass.CompareTo(a.Mass));

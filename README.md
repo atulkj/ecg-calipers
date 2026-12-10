@@ -124,7 +124,7 @@ One large box = 200 msec and 0.5 mV at standard settings, so `pts per 1000 msec 
 ```
 src/EcgCalipers.Core     grid detector, pulse check, calibration, caliper model, QTc maths (no Windows dependencies)
 src/EcgCalipers.App      the WPF overlay: OverlayWindow, CaliperLayer, QtcPanel, CalibrationDialog, ScreenCapture
-tests/EcgCalipers.Tests  44 tests on QTc formulas, calibration, synthetic grids (incl. MUSE-style dotted) and the pulse check, plus any images in samples/
+tests/EcgCalipers.Tests  45 tests on QTc formulas, calibration, synthetic grids (incl. MUSE-style dotted) and the pulse check, plus any images in samples/
 tools/EcgCalipers.Bench  runs the detector over a folder of screenshots
 samples/                 your own test tracings, kept local: git-ignored so they never reach GitHub
 ```
@@ -146,4 +146,5 @@ Ctrl+Shift+D copies the detector's view to the clipboard only when you ask; it m
 - Every build runs a self-test on a real Windows machine (`EcgCalipers.exe --selftest`): it opens a synthetic MUSE-style
   ECG, puts the overlay over it and checks calibration, see-through drawing, capture exclusion, zoom recalibration,
   the speed warning, the grid-lost flag, the menus, memory and handle stability, and responsiveness. The download link only updates when that passes.
-- The overlay draws in software. Version 0.1 used the graphics card, which caused an "Insufficient memory" crash.
+- Early builds could crash with "Insufficient memory": a loop in the grid detector never ended on some small grids
+  and used up all memory. It is fixed, and the tests now sweep hundreds of grid sizes to prove every detection finishes.
