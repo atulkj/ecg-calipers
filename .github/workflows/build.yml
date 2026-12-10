@@ -42,7 +42,7 @@ jobs:
 
       # Opens the app over a synthetic MUSE-style ECG and works it hard: calibration accuracy, see-through
       # drawing, capture exclusion, zoom-change recalibration, memory/GDI stability, UI responsiveness.
-      - name: Self-test (standard display mode)
+      - name: Self-test (software rendering, the default)
         timeout-minutes: 6
         shell: pwsh
         run: |
@@ -50,15 +50,15 @@ jobs:
           if (Test-Path selftest\report.txt) { Get-Content selftest\report.txt } else { "No report written" }
           exit $p.ExitCode
 
-      - name: Self-test (compatibility mode, for comparison)
+      - name: Self-test (GPU rendering, the old setup, for comparison)
         if: success() || failure()
         continue-on-error: true
         timeout-minutes: 5
         shell: pwsh
         run: |
           if (-not (Test-Path publish\EcgCalipers.exe)) { exit 0 }
-          $p = Start-Process -FilePath "publish\EcgCalipers.exe" -ArgumentList "--selftest","60","selftest-compat","--compat" -PassThru -Wait
-          if (Test-Path selftest-compat\report.txt) { Get-Content selftest-compat\report.txt } else { "No report written" }
+          $p = Start-Process -FilePath "publish\EcgCalipers.exe" -ArgumentList "--selftest","60","selftest-gpu","--gpu" -PassThru -Wait
+          if (Test-Path selftest-gpu\report.txt) { Get-Content selftest-gpu\report.txt } else { "No report written" }
           exit $p.ExitCode
 
       - uses: actions/upload-artifact@v4
@@ -67,7 +67,7 @@ jobs:
           name: selftest-results
           path: |
             selftest
-            selftest-compat
+            selftest-gpu
           if-no-files-found: ignore
 
       - name: Publish "Latest build" release
