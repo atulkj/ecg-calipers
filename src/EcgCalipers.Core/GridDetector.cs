@@ -174,18 +174,19 @@ public static class GridDetector
         int l1 = peaks.First(l => ac[l] >= 0.3 * maxPeak);
 
         // Period of the first strong repeat, refined across all its multiples.
-        var (t, mult) = TrackMultiples(ac, l1, maxLag);
+        var (t, mult) = TrackMultiples(ac, l1, maxLag, s);
 
         // That repeat may be 2, 3 or 4 small boxes if the first peak was weak (every 5th line of such a
         // lattice is still heavy, which would make the answer 2-4x too large). Step down to the fundamental:
         // a lattice of period t/m has autocorrelation bumps at every multiple of t/m, not only at multiples of t.
-        for (bool changed = true; changed;)
+        bool changed = true;
+        for (int pass = 0; changed && pass < 8; pass++)
         {
             changed = false;
             foreach (int m in new[] { 4, 3, 2 })
             {
                 double c = t / m;
-                if (c < 2) continue;
+                if (c < 2 || c < s + 0.5) continue; // a period can't sit inside the main lobe
                 bool all = true; double sum = 0;
                 for (int k = 1; k < m; k++)
                 {
@@ -195,7 +196,7 @@ public static class GridDetector
                 }
                 if (all && sum / (m - 1) > 0.04)
                 {
-                    (t, mult) = TrackMultiples(ac, c, maxLag);
+                    (t, mult) = TrackMultiples(ac, c, maxLag, s);
                     changed = true;
                     break;
                 }
@@ -274,19 +275,30 @@ public static class GridDetector
         return new FiveToOne(fineIsT, faint, ambiguous, spectral, cls, a5, ao);
     }
 
-    /// <summary>Follows autocorrelation peaks at k·T, re-fitting T as it goes (sub-pixel via parabolas).</summary>
-    private static (double period, List<(int k, double pos, double h)> mult) TrackMultiples(double[] ac, double t0, int maxLag)
+    /// <summary>
+    /// Follows autocorrelation peaks at k·T, re-fitting T as it goes (sub-pixel via parabolas).
+    ///
+    /// Bounded by construction. The search never looks inside the main lobe around lag 0 (below
+    /// <paramref name="minLag"/>): doing so once let the fitted period collapse towards zero, so k·T stopped
+    /// advancing and the loop ran until memory was exhausted. The period may also not drift more than 25%
+    /// from its starting value, and the number of steps is capped.
+    /// </summary>
+    private static (double period, List<(int k, double pos, double h)> mult) TrackMultiples(double[] ac, double t0, int maxLag, int minLag)
     {
         var list = new List<(int k, double pos, double h)>();
+        if (!(t0 >= 1.5) || double.IsInfinity(t0)) return (t0, list);
+        minLag = Math.Max(1, minLag);
         double t = t0;
         double swkp = 0, swkk = 0;
-        for (int k = 1; ; k++)
+        int maxSteps = (int)Math.Min(maxLag, Math.Ceiling(maxLag / (0.75 * t0)) + 1);
+        for (int k = 1; k <= maxSteps; k++)
         {
             double pred = k * t;
             if (pred > maxLag - 3) break;
             int win = Math.Max(1, (int)Math.Round(0.2 * t));
-            int lo = Math.Max(1, (int)Math.Floor(pred - win));
+            int lo = Math.Max(minLag, (int)Math.Floor(pred - win));
             int hi = Math.Min(maxLag - 2, (int)Math.Ceiling(pred + win));
+            if (hi < lo) continue; // this multiple falls inside the main lobe
             int best = lo;
             for (int i = lo; i <= hi; i++) if (ac[i] > ac[best]) best = i;
             double pos = best + ParabolicOffset(ac[best - 1], ac[best], ac[best + 1]);
@@ -295,7 +307,7 @@ public static class GridDetector
             double wgt = Math.Max(h, 0.02);
             swkp += wgt * k * pos;
             swkk += wgt * k * k;
-            t = swkp / swkk;
+            t = Math.Clamp(swkp / swkk, 0.75 * t0, 1.25 * t0);
         }
         return (t, list);
     }

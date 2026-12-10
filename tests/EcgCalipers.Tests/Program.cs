@@ -111,6 +111,29 @@ foreach (var (name, box, spec) in cases)
     }
 }
 
+// The detector must always finish quickly, whatever is under the window. (A loop that never ended on
+// small grids once grew a list until the app ran out of memory.) Sweep many grid sizes, including
+// far too small to measure, plus noise, and require every call to return within a few seconds.
+{
+    var specs = new[] { GridSpec.Pink, GridSpec.Grey, GridSpec.MuseDotted, GridSpec.Pink with { Blur = 1 }, GridSpec.Pink with { FineVisible = false } };
+    int runs = 0, slow = 0; double worstMs = 0; string worst = "";
+    var frng = new Random(99);
+    for (double box = 3.0; box <= 60 && slow == 0; box += box < 16 ? 0.13 : 0.9)
+        foreach (var spec in specs)
+        {
+            int w = 500 + frng.Next(0, 300), h = 300 + frng.Next(0, 200);
+            var img = TestPattern.Render(w, h, box, frng.NextDouble() * box, frng.NextDouble() * box, spec, frng);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var task = Task.Run(() => GridDetector.Detect(img, w, h, w * 4));
+            bool done = task.Wait(TimeSpan.FromSeconds(5));
+            runs++;
+            if (!done) { slow++; worst = $"box {box:0.00} px, {w}x{h}, spec #{Array.IndexOf(specs, spec)} did not finish"; break; }
+            if (sw.Elapsed.TotalMilliseconds > worstMs) { worstMs = sw.Elapsed.TotalMilliseconds; worst = $"box {box:0.00} px"; }
+        }
+    Check("Detector always finishes (grid sizes 3 to 60 px, five styles)", slow == 0, $"{runs} images, slowest {worstMs:0} ms ({worst})");
+    if (slow > 0) { Console.WriteLine("\nStopping: a detection is still running."); Environment.Exit(1); }
+}
+
 // No-grid images must be rejected rather than guessed.
 {
     var white = Enumerable.Repeat((byte)255, 800 * 500 * 4).ToArray();
