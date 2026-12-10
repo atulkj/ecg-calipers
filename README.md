@@ -56,6 +56,10 @@ Prefer Visual Studio? Open `EcgCalipers.sln`, set **EcgCalipers.App** as the sta
   A manual calibration is never overwritten until you press R.
 - When it isn't confident, it says so and leaves you a caliper for manual calibration (K). It never guesses.
 - ⚙ menu: paper speed (25/50 mm/s), gain (5/10/20 mm/mV), headline formula, tick marks, zoom watching.
+- The calipers are hidden from screenshots and screen sharing by default, which lets the app measure without flicker.
+  To capture calipers for teaching, untick ⚙ → *Hide calipers from screenshots*; zoom watching pauses while it's off.
+- If anything goes wrong, full error details are saved to `%LOCALAPPDATA%\EcgCalipers\error.log`
+  (technical details only, no patient data). Send that file and the problem can be diagnosed directly.
 
 ## 3. First-run checklist (please check these; they could only be verified on Windows)
 
@@ -109,7 +113,7 @@ One large box = 200 msec and 0.5 mV at standard settings, so `pts per 1000 msec 
 ```
 src/EcgCalipers.Core     detector, calibration, caliper model, QTc maths (no Windows dependencies)
 src/EcgCalipers.App      the WPF overlay: OverlayWindow, CaliperLayer, QtcPanel, CalibrationDialog, ScreenCapture
-tests/EcgCalipers.Tests  33 tests on QTc formulas, calibration and synthetic grids, plus any images in samples/
+tests/EcgCalipers.Tests  36 tests on QTc formulas, calibration and synthetic grids (incl. MUSE-style dotted), plus any images in samples/
 tools/EcgCalipers.Bench  runs the detector over a folder of screenshots
 samples/                 your own test tracings, kept local: git-ignored so they never reach GitHub
 ```
@@ -119,13 +123,16 @@ QTc formulas (RR in seconds): Bazett QT/√RR · Fridericia QT/∛RR · Framingh
 ## 6. Privacy
 
 Screen captures live in memory only and are discarded after measuring. Nothing is written to disk except
-`%APPDATA%\EcgCalipers\settings.json` (window position and preferences). No network access.
+`%APPDATA%\EcgCalipers\settings.json` (window position and preferences) and, after an error,
+`%LOCALAPPDATA%\EcgCalipers\error.log` (stack trace and memory figures). No network access.
 Ctrl+Shift+D copies the detector's view to the clipboard only when you ask; it may contain patient details.
 
 ## 7. Not done yet / known limits
 
 - **Stage 7** (R-peak detection to pre-place the RR caliper, suggested QT end) is not built. The caliper roles are in place for it.
 - The standardisation pulse is not yet used to cross-check speed and gain; set 50 mm/s or other gains in ⚙.
-- Tested against screenshots, not yet live on MUSE. See the checklist in section 3.
-- The tests ran on Linux, and every app source file was syntax-checked there; the Windows UI itself was not compiled there.
-  If `build.cmd` reports a compile error, send me the message.
+- Every build runs a self-test on a real Windows machine (`EcgCalipers.exe --selftest`): it opens a synthetic MUSE-style
+  ECG, puts the overlay over it and checks calibration, see-through drawing, capture exclusion, zoom recalibration,
+  memory and handle stability, and responsiveness. The download link only updates when that passes.
+- The overlay draws in software (version 0.1 used the graphics card, which caused an "Insufficient memory" crash).
+  `EcgCalipers.exe --gpu` brings back the old drawing, for comparison only.
