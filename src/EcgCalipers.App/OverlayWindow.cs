@@ -1,0 +1,637 @@
+using System.ComponentModel;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shell;
+using System.Windows.Threading;
+using EcgCalipers.Core;
+
+namespace EcgCalipers.App;
+
+/// <summary>
+/// The transparent, always-on-top overlay. On open it measures the ECG grid underneath and
+/// drops a calibrated caliper, with no dialogs. It re-measures when moved, resized or when the
+/// zoom underneath changes, and falls back to manual calibration when it isn't confident.
+/// </summary>
+public sealed class OverlayWindow : Window
+{
+    private enum DetectReason { Startup, Explicit, Settle, Poll }
+
+    private const int HotkeyId = 0xEC6;
+    private const uint HotkeyVk = 0x45; // E  (Ctrl+Alt+E)
+
+    private readonly AppSettings _settings = AppSettings.Load();
+    private readonly CaliperLayer _layer = new();
+    private readonly QtcPanel _qtc = new();
+    private readonly TextBlock _status = new();
+    private readonly Border _banner = new();
+    private readonly TextBlock _bannerText = new();
+    private readonly DispatcherTimer _bannerTimer = new() { Interval = TimeSpan.FromSeconds(7) };
+    private readonly DispatcherTimer _pollTimer = new() { Interval = TimeSpan.FromSeconds(1.5) };
+    private readonly DispatcherTimer _settleTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
+
+    private Calibration _cal = Calibration.None;
+    private double _gridLx, _gridLy;          // last confident grid, in points
+    private bool _detecting;
+    private bool _affinityWorks = true;
+    private bool _hotkeyRegistered;
+    private IntPtr _hwnd;
+    private ScreenCapture.Frame? _lastFrame;  // kept in memory only, for the Ctrl+Shift+D diagnostic
+
+    public OverlayWindow()
+    {
+        Title = "ECG Calipers";
+        WindowStyle = WindowStyle.None;
+        AllowsTransparency = true;
+        Background = Brushes.Transparent;
+        Topmost = true;
+        ResizeMode = ResizeMode.CanResize;
+        MinWidth = 360;
+        MinHeight = 220;
+        FontFamily = new FontFamily("Segoe UI");
+        WindowChrome.SetWindowChrome(this, new WindowChrome
+        {
+            CaptionHeight = 0,
+            ResizeBorderThickness = new Thickness(6),
+            GlassFrameThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(0),
+            UseAeroCaptionButtons = false,
+        });
+
+        RestorePlacement();
+        Content = BuildLayout();
+        _layer.ShowTicks = _settings.ShowTicks;
+
+        _layer.Changed += (_, _) => UpdateReadouts();
+        _qtc.CopyRequested += (_, _) => Copy();
+        _bannerTimer.Tick += (_, _) => { _banner.Visibility = Visibility.Collapsed; _bannerTimer.Stop(); };
+        _settleTimer.Tick += async (_, _) => { _settleTimer.Stop(); await DetectAsync(DetectReason.Settle); };
+        _pollTimer.Tick += async (_, _) =>
+        {
+            if (_settings.WatchZoom && _affinityWorks && !_layer.IsDragging && IsActiveOrVisible())
+                await DetectAsync(DetectReason.Poll);
+        };
+
+        SourceInitialized += (_, _) => OnSourceInitialized();
+        ContentRendered += async (_, _) =>
+        {
+            await Task.Delay(150);
+            await DetectAsync(DetectReason.Startup);
+            _pollTimer.Start();
+        };
+        LocationChanged += (_, _) => RestartSettle();
+        SizeChanged += (_, _) => RestartSettle();
+        DpiChanged += (_, _) => RestartSettle();
+        StateChanged += async (_, _) =>
+        {
+            if (WindowState == WindowState.Normal) await DetectAsync(DetectReason.Explicit);
+        };
+        PreviewKeyDown += OnPreviewKeyDown;
+        Closing += OnClosing;
+        UpdateReadouts();
+    }
+
+    // ================================================================ layout
+
+    private UIElement BuildLayout()
+    {
+        var root = new Grid();
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        var toolbar = BuildToolbar();
+        Grid.SetRow(toolbar, 0);
+        root.Children.Add(toolbar);
+
+        // Alpha 1/255: invisible, but lets the window receive mouse clicks over the tracing.
+        var content = new Grid { Background = new SolidColorBrush(Color.FromArgb(1, 255, 255, 255)) };
+        content.Children.Add(_layer);
+        content.Children.Add(_qtc);
+        _bannerText.Foreground = Brushes.White;
+        _bannerText.TextWrapping = TextWrapping.Wrap;
+        _bannerText.FontSize = 13;
+        _banner.Child = _bannerText;
+        _banner.Background = new SolidColorBrush(Color.FromArgb(235, 0x26, 0x32, 0x38));
+        _banner.CornerRadius = new CornerRadius(6);
+        _banner.Padding = new Thickness(12, 8, 12, 8);
+        _banner.Margin = new Thickness(0, 0, 0, 16);
+        _banner.MaxWidth = 560;
+        _banner.HorizontalAlignment = HorizontalAlignment.Center;
+        _banner.VerticalAlignment = VerticalAlignment.Bottom;
+        _banner.Visibility = Visibility.Collapsed;
+        _banner.IsHitTestVisible = false;
+        content.Children.Add(_banner);
+        Grid.SetRow(content, 1);
+        root.Children.Add(content);
+
+        var outline = new Border
+        {
+            BorderBrush = new SolidColorBrush(Color.FromArgb(190, 0x15, 0x65, 0xC0)),
+            BorderThickness = new Thickness(2),
+            IsHitTestVisible = false,
+        };
+        Grid.SetRowSpan(outline, 2);
+        root.Children.Add(outline);
+        return root;
+    }
+
+    private Border BuildToolbar()
+    {
+        var dock = new DockPanel { LastChildFill = true };
+
+        var right = new StackPanel { Orientation = Orientation.Horizontal };
+        DockPanel.SetDock(right, Dock.Right);
+        Button? settingsButton = null;
+        settingsButton = ToolButton("⚙", "Settings", () => ShowSettingsMenu(settingsButton!));
+        right.Children.Add(settingsButton);
+        right.Children.Add(ToolButton("?", "Keyboard shortcuts (F1)", ShowHelp));
+        right.Children.Add(ToolButton("–", "Minimise (Ctrl+Alt+E brings it back)", () => WindowState = WindowState.Minimized));
+        right.Children.Add(ToolButton("✕", "Close", Close));
+        dock.Children.Add(right);
+
+        var left = new StackPanel { Orientation = Orientation.Horizontal };
+        DockPanel.SetDock(left, Dock.Left);
+        left.Children.Add(ToolButton("Time", "Add a time caliper (T)", AddTimeCaliper));
+        left.Children.Add(ToolButton("Amp", "Add an amplitude caliper (A)", AddAmplitudeCaliper));
+        left.Children.Add(ToolButton("QTc", "QTc: RR and QT calipers with live readout (Q)", ToggleQtc));
+        left.Children.Add(ToolButton("March", "March out the selected caliper (M)", ToggleMarch));
+        left.Children.Add(ToolButton("Calibrate", "Calibrate manually with the selected caliper (K)", ManualCalibrate));
+        left.Children.Add(ToolButton("Re-detect", "Measure the grid again (R)", async () => await DetectAsync(DetectReason.Explicit)));
+        dock.Children.Add(left);
+
+        _status.Foreground = new SolidColorBrush(Color.FromRgb(0xCF, 0xD8, 0xDC));
+        _status.VerticalAlignment = VerticalAlignment.Center;
+        _status.Margin = new Thickness(10, 0, 6, 0);
+        _status.TextTrimming = TextTrimming.CharacterEllipsis;
+        _status.FontSize = 12;
+        dock.Children.Add(_status);
+
+        var bar = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(238, 0x26, 0x32, 0x38)),
+            Padding = new Thickness(4, 3, 4, 3),
+            Child = dock,
+        };
+        // Drag the window by the toolbar. Buttons handle their own clicks, so this only fires on the bar itself.
+        bar.MouseLeftButtonDown += (_, e) =>
+        {
+            if (e.ButtonState == MouseButtonState.Pressed)
+                try { DragMove(); } catch (InvalidOperationException) { }
+        };
+        return bar;
+    }
+
+    private static Button ToolButton(string text, string tip, Action onClick)
+    {
+        var b = new Button
+        {
+            Content = text,
+            ToolTip = tip,
+            Padding = new Thickness(9, 3, 9, 3),
+            Margin = new Thickness(1, 0, 1, 0),
+            Foreground = Brushes.White,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Focusable = false, // keep keyboard shortcuts with the overlay
+            Cursor = Cursors.Hand,
+        };
+        b.Click += (_, _) => onClick();
+        return b;
+    }
+
+    // ================================================================ window plumbing
+
+    private void OnSourceInitialized()
+    {
+        _hwnd = new WindowInteropHelper(this).Handle;
+        HwndSource.FromHwnd(_hwnd)?.AddHook(WndProc);
+        _hotkeyRegistered = NativeMethods.RegisterHotKey(_hwnd, HotkeyId,
+            NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, HotkeyVk);
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == NativeMethods.WM_HOTKEY && wParam.ToInt32() == HotkeyId)
+        {
+            handled = true;
+            if (WindowState == WindowState.Minimized || !IsActive)
+            {
+                WindowState = WindowState.Normal;
+                Activate();
+                Topmost = true;
+                _layer.Focus();
+                _ = DetectAsync(DetectReason.Explicit);
+            }
+            else WindowState = WindowState.Minimized;
+        }
+        return IntPtr.Zero;
+    }
+
+    private void RestorePlacement()
+    {
+        Width = Math.Max(MinWidth, _settings.Width);
+        Height = Math.Max(MinHeight, _settings.Height);
+        bool onScreen = !double.IsNaN(_settings.Left) && !double.IsNaN(_settings.Top)
+            && _settings.Left < SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth - 80
+            && _settings.Top < SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight - 60
+            && _settings.Left + Width > SystemParameters.VirtualScreenLeft + 80
+            && _settings.Top > SystemParameters.VirtualScreenTop - 10;
+        if (onScreen)
+        {
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = _settings.Left;
+            Top = _settings.Top;
+        }
+        else WindowStartupLocation = WindowStartupLocation.CenterScreen;
+    }
+
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
+        _settings.Left = bounds.Left; _settings.Top = bounds.Top;
+        _settings.Width = bounds.Width; _settings.Height = bounds.Height;
+        _settings.Save();
+        if (_hotkeyRegistered) NativeMethods.UnregisterHotKey(_hwnd, HotkeyId);
+        _pollTimer.Stop();
+        _lastFrame = null;
+    }
+
+    private bool IsActiveOrVisible() => IsVisible && WindowState == WindowState.Normal;
+
+    private void RestartSettle()
+    {
+        if (!IsLoaded) return;
+        _settleTimer.Stop();
+        _settleTimer.Start();
+    }
+
+    // ================================================================ grid detection
+
+    private async Task DetectAsync(DetectReason reason)
+    {
+        if (_detecting || !IsLoaded || WindowState == WindowState.Minimized) return;
+        if (_layer.ActualWidth < 40 || _layer.ActualHeight < 40) return;
+        _detecting = true;
+        try
+        {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            // Per-monitor DPI aware, so PointToScreen gives physical pixels.
+            var origin = _layer.PointToScreen(new Point(0, 0));
+            int x = (int)Math.Round(origin.X), y = (int)Math.Round(origin.Y);
+            int w = (int)Math.Round(_layer.ActualWidth * dpi.DpiScaleX);
+            int h = (int)Math.Round(_layer.ActualHeight * dpi.DpiScaleY);
+
+            var frame = await CaptureUnderneathAsync(x, y, w, h, reason);
+            if (frame is null)
+            {
+                if (reason is DetectReason.Startup or DetectReason.Explicit)
+                    ShowBanner("Couldn't read the screen under the window. Calibrate manually: stretch a caliper over 5 large boxes and press K.");
+                return;
+            }
+            _lastFrame = frame;
+            var result = await Task.Run(() => GridDetector.Detect(frame.Bgra, frame.Width, frame.Height, frame.Stride));
+            // Offset between the rounded capture origin and the layer's true origin (physical pixels).
+            ApplyDetection(result, dpi, reason, x - origin.X, y - origin.Y);
+        }
+        finally
+        {
+            _detecting = false;
+        }
+    }
+
+    /// <summary>Captures the screen under the overlay without the overlay itself in it.</summary>
+    private async Task<ScreenCapture.Frame?> CaptureUnderneathAsync(int x, int y, int w, int h, DetectReason reason)
+    {
+        if (_affinityWorks && _hwnd != IntPtr.Zero)
+        {
+            // Exclude this window from screen capture (Windows 10 2004+) just for the moment of capture.
+            if (NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE))
+            {
+                try
+                {
+                    await Task.Delay(60); // let the compositor apply it
+                    return ScreenCapture.Capture(x, y, w, h);
+                }
+                finally
+                {
+                    NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_NONE);
+                }
+            }
+            _affinityWorks = false; // older Windows: fall back to hiding the window briefly
+        }
+        if (reason == DetectReason.Poll) return null; // don't flicker every 1.5 s
+        double opacity = Opacity;
+        Opacity = 0;
+        try
+        {
+            await Task.Delay(90);
+            return ScreenCapture.Capture(x, y, w, h);
+        }
+        finally
+        {
+            Opacity = opacity;
+        }
+    }
+
+    private void ApplyDetection(GridResult r, DpiScale dpi, DetectReason reason, double offX, double offY)
+    {
+        bool explicitAsk = reason is DetectReason.Startup or DetectReason.Explicit;
+
+        if (!r.IsConfident())
+        {
+            _layer.ClearGrid();
+            if (explicitAsk)
+            {
+                if (_cal.TimeSource == CalibrationSource.Auto) _cal = Calibration.None; // stale for this tracing
+                if (!_layer.Calipers.Any(c => c.Kind == CaliperKind.Time)) AddTimeCaliper();
+                ShowBanner($"Couldn't lock on to the grid ({r.Message.TrimEnd('.')}). " +
+                           "Stretch the caliper across 5 large boxes and press K to calibrate manually.", 12);
+            }
+            UpdateReadouts();
+            return;
+        }
+
+        double lx = r.LargeBoxX / dpi.DpiScaleX, ly = r.LargeBoxY / dpi.DpiScaleY;
+        _layer.SetGrid(lx, ly, (r.PhaseX + offX) / dpi.DpiScaleX, (r.PhaseY + offY) / dpi.DpiScaleY);
+
+        // A manual calibration stands until the user presses R.
+        if (_cal.TimeSource == CalibrationSource.Manual && reason != DetectReason.Explicit)
+        {
+            UpdateReadouts();
+            return;
+        }
+
+        var fresh = Calibration.FromGrid(lx, ly, _settings.Paper);
+        bool hadAuto = _cal.HasTime && _cal.TimeSource == CalibrationSource.Auto;
+        bool changed = !hadAuto || Math.Abs(fresh.MsPerUnit - _cal.MsPerUnit) / _cal.MsPerUnit > 0.01;
+        _gridLx = lx; _gridLy = ly;
+
+        if (explicitAsk || changed)
+        {
+            _cal = fresh;
+            if (!explicitAsk && hadAuto)
+                ShowBanner($"Zoom changed: recalibrated to {fresh.UnitsPer1000Ms:0.#} pts = 1000 msec.");
+            else if (explicitAsk)
+                ShowBanner($"Calibrated automatically: {fresh.UnitsPer1000Ms:0.#} pts = 1000 msec. " +
+                           "The blue ticks on the edges should sit on the heavy grid lines.", 5);
+        }
+
+        if (reason == DetectReason.Startup && _layer.Calipers.Count == 0) AddTimeCaliper();
+        UpdateReadouts();
+    }
+
+    // ================================================================ caliper commands
+
+    private double LargeBoxPoints => _cal.HasTime ? _settings.Paper.MsPerLargeBox / _cal.MsPerUnit : 30;
+    private double LargeBoxPointsY => _cal.HasAmplitude ? _settings.Paper.MvPerLargeBox / _cal.MvPerUnit : LargeBoxPoints;
+
+    private void AddTimeCaliper()
+    {
+        double span = 4 * LargeBoxPoints; // 800 msec at 25 mm/s
+        double cx = _layer.ActualWidth / 2, cy = _layer.ActualHeight / 2 + 18 * (_layer.Calipers.Count % 4);
+        _layer.Add(new Caliper { Kind = CaliperKind.Time, Bar1 = cx - span / 2, Bar2 = cx + span / 2, Cross = cy });
+        _layer.Focus();
+    }
+
+    private void AddAmplitudeCaliper()
+    {
+        double span = 2 * LargeBoxPointsY; // 1 mV at 10 mm/mV
+        double cx = _layer.ActualWidth * 0.3 + 18 * (_layer.Calipers.Count % 4), cy = _layer.ActualHeight / 2;
+        _layer.Add(new Caliper { Kind = CaliperKind.Amplitude, Bar1 = cy - span / 2, Bar2 = cy + span / 2, Cross = cx });
+        _layer.Focus();
+    }
+
+    private Caliper? RR => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.RR);
+    private Caliper? QT => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.QT);
+
+    /// <summary>Q: drop an RR and a QT caliper together with the live panel; Q again removes them.</summary>
+    private void ToggleQtc()
+    {
+        if (RR is not null || QT is not null)
+        {
+            foreach (var c in _layer.Calipers.Where(c => c.Role != CaliperRole.Plain).ToList()) _layer.Remove(c);
+            UpdateReadouts();
+            return;
+        }
+        double box = LargeBoxPoints, w = _layer.ActualWidth, h = _layer.ActualHeight;
+        double x0 = Math.Max(20, w * 0.3);
+        _layer.Add(new Caliper { Role = CaliperRole.QT, Bar1 = x0, Bar2 = x0 + 2 * box, Cross = h * 0.62 });
+        _layer.Add(new Caliper { Role = CaliperRole.RR, Bar1 = x0, Bar2 = x0 + 4 * box, Cross = h * 0.38 });
+        _layer.Focus();
+        if (!_cal.HasTime) ShowBanner("Not calibrated yet: press R to detect the grid, or K to calibrate manually.");
+    }
+
+    private void ToggleMarch()
+    {
+        var c = _layer.Selected is { Kind: CaliperKind.Time } s ? s : RR ?? _layer.Calipers.FirstOrDefault(k => k.Kind == CaliperKind.Time);
+        if (c is null) { ShowBanner("Add a time caliper first (T)."); return; }
+        c.MarchOut = !c.MarchOut;
+        _layer.RaiseChanged();
+    }
+
+    private void SetBeats(int n)
+    {
+        var c = _layer.Selected is { Kind: CaliperKind.Time } s ? s : RR;
+        if (c is null) return;
+        c.Beats = n;
+        _layer.RaiseChanged();
+        if (n > 1) ShowBanner($"Caliper spans {n} beats: stretch it across {n} intervals; it shows the mean.", 4);
+    }
+
+    private void ManualCalibrate()
+    {
+        var c = _layer.Selected ?? _layer.Calipers.FirstOrDefault(k => k.Kind == CaliperKind.Time);
+        if (c is null)
+        {
+            AddTimeCaliper();
+            ShowBanner("Stretch this caliper across a known interval (e.g. 5 large boxes), then press K again.");
+            return;
+        }
+        var dlg = new CalibrationDialog(c.Kind, c.Span) { Owner = this };
+        if (dlg.ShowDialog() != true) return;
+
+        if (c.Kind == CaliperKind.Time)
+        {
+            c.Beats = 1;
+            _cal = _cal.WithManualTime(c.Span, dlg.Value, _settings.Paper);
+            _layer.ClearGrid();
+            ShowBanner($"Manual calibration: {_cal.UnitsPer1000Ms:0.#} pts = 1000 msec. Press R to go back to automatic.");
+        }
+        else
+        {
+            _cal = _cal.WithManualAmplitude(c.Span, dlg.Value);
+            ShowBanner("Amplitude calibrated manually.");
+        }
+        UpdateReadouts();
+    }
+
+    private void DeleteSelected()
+    {
+        if (_layer.Selected is { } c) _layer.Remove(c);
+    }
+
+    private void Copy()
+    {
+        string? text = null;
+        if (RR is not null && QT is not null && QtcReadout.From(RR, QT, _cal) is { } r)
+            text = r.ToClipboardText(_settings.Formula);
+        else if (_layer.Selected is { } c)
+            text = c.Label(_cal);
+        if (text is null) return;
+        for (int i = 0; i < 5; i++)
+        {
+            try { Clipboard.SetText(text); ShowBanner($"Copied: {text}", 3); return; }
+            catch (System.Runtime.InteropServices.COMException) { Thread.Sleep(40); } // clipboard busy
+        }
+    }
+
+    /// <summary>Diagnostic: puts exactly what the detector saw on the clipboard (memory only, nothing saved).</summary>
+    private void CopyDetectorView()
+    {
+        if (_lastFrame is not { } f) { ShowBanner("Nothing captured yet. Press R first."); return; }
+        var bmp = BitmapSource.Create(f.Width, f.Height, 96, 96, PixelFormats.Bgr32, null, f.Bgra, f.Stride);
+        try
+        {
+            Clipboard.SetImage(bmp);
+            ShowBanner("Copied the detector's view to the clipboard. It may contain patient details; handle it accordingly.", 6);
+        }
+        catch (System.Runtime.InteropServices.COMException) { ShowBanner("Clipboard busy; try again."); }
+    }
+
+    // ================================================================ readouts
+
+    private void UpdateReadouts()
+    {
+        _layer.Calibration = _cal;
+
+        var rr = RR; var qt = QT;
+        if (rr is null && qt is null) _qtc.Visibility = Visibility.Collapsed;
+        else
+        {
+            _qtc.Visibility = Visibility.Visible;
+            _qtc.Update(QtcReadout.From(rr, qt, _cal), _settings.Formula);
+        }
+
+        string paper = $"{_settings.SpeedMmPerSec:0} mm/s, {_settings.GainMmPerMv:0} mm/mV";
+        string state = _cal.TimeSource switch
+        {
+            CalibrationSource.Auto => _layer.GridLocked ? "  ✓ grid locked" : "  (grid not visible)",
+            CalibrationSource.Manual => "",
+            _ => "  · press R to detect or K to calibrate",
+        };
+        _status.Text = $"{_cal.Describe()}{state}   ·   {paper}";
+        _status.Foreground = new SolidColorBrush(_cal.HasTime ? Color.FromRgb(0xCF, 0xD8, 0xDC) : Color.FromRgb(0xFF, 0xB7, 0x4D));
+    }
+
+    private void ShowBanner(string text, double seconds = 7)
+    {
+        _bannerText.Text = text;
+        _banner.Visibility = Visibility.Visible;
+        _bannerTimer.Stop();
+        _bannerTimer.Interval = TimeSpan.FromSeconds(seconds);
+        _bannerTimer.Start();
+    }
+
+    // ================================================================ keyboard
+
+    private void OnPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var mods = Keyboard.Modifiers;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        bool ctrl = mods.HasFlag(ModifierKeys.Control), shift = mods.HasFlag(ModifierKeys.Shift);
+        e.Handled = true;
+
+        if (ctrl && shift && key == Key.D) { CopyDetectorView(); return; }
+        if (ctrl && key == Key.C) { Copy(); return; }
+
+        double step = shift ? 10 : ctrl ? 0.25 : 1;
+        switch (key)
+        {
+            case Key.T: AddTimeCaliper(); break;
+            case Key.A: AddAmplitudeCaliper(); break;
+            case Key.Q: ToggleQtc(); break;
+            case Key.M: ToggleMarch(); break;
+            case Key.K: ManualCalibrate(); break;
+            case Key.R: _ = DetectAsync(DetectReason.Explicit); break;
+            case Key.C: Copy(); break;
+            case Key.Delete: case Key.Back: DeleteSelected(); break;
+            case Key.Escape: _layer.Select(null, CaliperPart.None); break;
+            case Key.Tab: _layer.SelectNext(); break;
+            case Key.Left: _layer.Nudge(-step, 0); break;
+            case Key.Right: _layer.Nudge(step, 0); break;
+            case Key.Up: _layer.Nudge(0, -step); break;
+            case Key.Down: _layer.Nudge(0, step); break;
+            case Key.F1: case Key.H: ShowHelp(); break;
+            case >= Key.D1 and <= Key.D9: SetBeats(key - Key.D0); break;
+            case >= Key.NumPad1 and <= Key.NumPad9: SetBeats(key - Key.NumPad0); break;
+            default: e.Handled = false; break;
+        }
+    }
+
+    private void ShowHelp()
+    {
+        string hotkey = _hotkeyRegistered ? "Ctrl+Alt+E   show / hide the overlay from any app" : "(Ctrl+Alt+E is in use by another app)";
+        MessageBox.Show(this,
+            "T            add a time caliper\n" +
+            "A            add an amplitude caliper\n" +
+            "Q            QTc: RR + QT calipers with live readout (Q again removes)\n" +
+            "1–9          beats spanned by the RR (or selected) caliper; shows the mean\n" +
+            "M            march out the selected caliper\n" +
+            "C, Ctrl+C    copy the QTc line (or the selected measurement)\n" +
+            "R            re-detect the grid (returns to automatic calibration)\n" +
+            "K            calibrate manually with the selected caliper\n" +
+            "Arrows       nudge (Shift ×10, Ctrl ×¼); a clicked bar moves alone\n" +
+            "Tab          next caliper        Delete  remove caliper        Esc  deselect\n" +
+            "Ctrl+Shift+D copy what the detector saw (diagnostic)\n" +
+            hotkey + "\n\n" +
+            "Drag bars to resize, the crossbar or label to move. Drag the window by its toolbar; resize from any edge.\n" +
+            "Nothing is saved or sent anywhere; screen captures stay in memory.",
+            "ECG Calipers: shortcuts", MessageBoxButton.OK, MessageBoxImage.None);
+    }
+
+    // ================================================================ settings
+
+    private void ShowSettingsMenu(Button anchor)
+    {
+        var menu = new ContextMenu { PlacementTarget = anchor, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+
+        var speed = new MenuItem { Header = "Paper speed" };
+        foreach (var s in new[] { 25.0, 50.0 })
+            speed.Items.Add(Check($"{s:0} mm/s", _settings.SpeedMmPerSec == s, () => { _settings.SpeedMmPerSec = s; PaperChanged(); }));
+        menu.Items.Add(speed);
+
+        var gain = new MenuItem { Header = "Gain" };
+        foreach (var g in new[] { 5.0, 10.0, 20.0 })
+            gain.Items.Add(Check($"{g:0} mm/mV", _settings.GainMmPerMv == g, () => { _settings.GainMmPerMv = g; PaperChanged(); }));
+        menu.Items.Add(gain);
+
+        var formula = new MenuItem { Header = "Headline QTc formula" };
+        foreach (var f in Enum.GetValues<QtcFormula>())
+            formula.Items.Add(Check(f.ToString(), _settings.Formula == f, () => { _settings.Formula = f; UpdateReadouts(); }));
+        menu.Items.Add(formula);
+
+        menu.Items.Add(new Separator());
+        menu.Items.Add(Check("Show grid tick marks", _settings.ShowTicks, () => { _settings.ShowTicks = !_settings.ShowTicks; _layer.ShowTicks = _settings.ShowTicks; }));
+        menu.Items.Add(Check("Recalibrate when zoom changes", _settings.WatchZoom, () => _settings.WatchZoom = !_settings.WatchZoom));
+        menu.IsOpen = true;
+    }
+
+    private static MenuItem Check(string header, bool isChecked, Action onClick)
+    {
+        var item = new MenuItem { Header = header, IsCheckable = true, IsChecked = isChecked };
+        item.Click += (_, _) => onClick();
+        return item;
+    }
+
+    private void PaperChanged()
+    {
+        if (_cal.TimeSource == CalibrationSource.Auto && _gridLx > 0)
+            _cal = Calibration.FromGrid(_gridLx, _gridLy, _settings.Paper);
+        else if (_cal.TimeSource == CalibrationSource.Manual)
+            ShowBanner("Manual calibration is in msec, so paper speed doesn't change it. Press R to use the grid instead.");
+        UpdateReadouts();
+    }
+}
