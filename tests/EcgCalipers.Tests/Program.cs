@@ -87,6 +87,30 @@ foreach (var (name, box, spec) in cases)
     Check("Heavy-line phase within 0.5 px (tick marks land on lines)", dx < 0.5 && dy < 0.5, $"dx {dx:0.00}, dy {dy:0.00}");
 }
 
+// Standardisation pulse: a cross-check on paper speed and gain.
+{
+    var pulseCases = new (string name, GridSpec spec, double box, double pw, double ph, int count, double? speed, double? gain)[]
+    {
+        ("standard 25 mm/s, 10 mm/mV", GridSpec.Pink, 29.4, 1, 2, 3, 25, 10),
+        ("50 mm/s", GridSpec.Pink, 29.4, 2, 2, 3, 50, 10),
+        ("half gain 5 mm/mV", GridSpec.Grey, 27.1, 1, 1, 3, 25, 5),
+        ("double gain 20 mm/mV", GridSpec.Pink, 23.6, 1, 4, 3, 25, 20),
+        ("MUSE dotted grid, standard", GridSpec.MuseDotted, 23.7, 1, 2, 3, 25, 10),
+        ("MUSE dotted grid, 50 mm/s", GridSpec.MuseDotted, 18.9, 2, 2, 3, 50, 10),
+        ("no pulse in view", GridSpec.Pink, 29.4, 0, 2, 0, null, null),
+        ("no pulse, dotted grid", GridSpec.MuseDotted, 23.7, 0, 2, 0, null, null),
+    };
+    var pd = new PulseDetector();
+    foreach (var c in pulseCases)
+    {
+        var img = TestPattern.Render(1400, 800, c.box, 6.2, 9.4, c.spec, rng, pulseWidthBoxes: c.pw, pulseHeightBoxes: c.ph, pulseX: 60);
+        var grid = GridDetector.Detect(img, 1400, 800, 1400 * 4);
+        var pc = pd.Detect(img, 1400, 800, 1400 * 4, grid);
+        Check($"Pulse check: {c.name}", pc.Count == c.count && pc.SpeedMmPerSec == c.speed && pc.GainMmPerMv == c.gain,
+            $"{pc.Count} pulses, speed {pc.SpeedMmPerSec?.ToString() ?? "-"}, gain {pc.GainMmPerMv?.ToString() ?? "-"}");
+    }
+}
+
 // No-grid images must be rejected rather than guessed.
 {
     var white = Enumerable.Repeat((byte)255, 800 * 500 * 4).ToArray();
@@ -110,6 +134,9 @@ if (samples != null)
         double pts = 5 * res.LargeBoxX;
         Check($"Sample {Path.GetFileName(f)}", res.IsConfident() && Math.Abs(pts - expected) / expected < 0.01,
             $"{pts:0.00} pts/1000 msec (expected {expected}), conf {res.Confidence:0.00}");
+        var pc = new PulseDetector().Detect(img.Bgra, img.Width, img.Height, img.Stride, res);
+        Check($"Sample {Path.GetFileName(f)} pulse", pc.Count == 0 || (pc.SpeedMmPerSec is null or 25 && pc.GainMmPerMv is null or 10),
+            $"{pc.Count} pulses, speed {pc.SpeedMmPerSec?.ToString() ?? "-"}, gain {pc.GainMmPerMv?.ToString() ?? "-"}");
     }
 }
 else Console.WriteLine("(samples folder not found; skipped)");

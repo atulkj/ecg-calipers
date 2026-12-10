@@ -21,9 +21,6 @@ public sealed class AppSettings
     public bool WatchZoom { get; set; } = true;
     /// <summary>Keep the overlay out of screenshots and screen sharing (also lets it measure without flicker).</summary>
     public bool HideFromScreenshots { get; set; } = true;
-    /// <summary>Render the overlay on the GPU. Off by default: GPU rendering of layered windows is a known
-    /// cause of WPF "Insufficient memory" render failures.</summary>
-    public bool GpuRendering { get; set; }
 
     public PaperSettings Paper => new(SpeedMmPerSec, GainMmPerMv);
 

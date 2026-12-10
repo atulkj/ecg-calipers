@@ -91,17 +91,19 @@ internal sealed class SelfTest
     }
 
     /// <summary>Renders the test ECG at a given large-box size in physical pixels (a "zoom level").</summary>
-    private readonly Dictionary<(double box, int shift), (byte[] pixels, BitmapSource bmp)> _patterns = new();
+    private readonly Dictionary<(double box, int shift, double pulse), (byte[] pixels, BitmapSource bmp)> _patterns = new();
+    private double _pulseWidth = 1; // standardisation pulse width in large boxes (1 = 25 mm/s)
 
     private void ShowPattern(double box)
     {
         _box = box;
-        if (!_patterns.TryGetValue((box, _patternShift), out var p))
+        if (!_patterns.TryGetValue((box, _patternShift, _pulseWidth), out var p))
         {
-            var pixels = TestPattern.Render(PatternW, PatternH, box, 7.3 + _patternShift, 4.1, Spec, new Random(5));
+            var pixels = TestPattern.Render(PatternW, PatternH, box, 7.3 + _patternShift, 4.1, Spec, new Random(5),
+                pulseWidthBoxes: _pulseWidth, pulseHeightBoxes: 2, pulseX: 200);
             var bmp = BitmapSource.Create(PatternW, PatternH, 96 * _scale, 96 * _scale, PixelFormats.Bgr32, null, pixels, PatternW * 4);
             bmp.Freeze();
-            p = _patterns[(box, _patternShift)] = (pixels, bmp);
+            p = _patterns[(box, _patternShift, _pulseWidth)] = (pixels, bmp);
         }
         _patternPixels = p.pixels;
         _patternImage!.Source = p.bmp;
@@ -126,7 +128,7 @@ internal sealed class SelfTest
 
     private async Task RunAsync()
     {
-        Log($"Display scaling {_scale:0.##}, overlay mode {CrashLog.DisplayMode}, excluded from capture: {_overlay.ExcludedFromCapture}");
+        Log($"Display scaling {_scale:0.##}, excluded from capture: {_overlay.ExcludedFromCapture}");
         PrerenderPatterns();
         await Task.Delay(1200);
         await _overlay.RedetectAsync();
@@ -140,6 +142,7 @@ internal sealed class SelfTest
 
         // 2. The detector's own capture must not contain the overlay.
         await Task.Delay(700);
+        await WaitUntil(() => !_overlay.IsDetecting, TimeSpan.FromSeconds(5)); // the capture buffer is reused between checks
         if (_overlay.LastFrame is { } frame)
         {
             Save(frame.Bgra, frame.Width, frame.Height, "detector_view.png");
@@ -172,6 +175,9 @@ internal sealed class SelfTest
         _overlay.ToggleQtc();
         Check(_overlay.Layer.Calipers.Count == 0, $"Q again removes the QTc calipers ({_overlay.Layer.Calipers.Count} left)");
         _overlay.AddTimeCaliper();
+
+        // 4a. Safety checks: speed/gain cross-check from the standardisation pulse, and loss of the grid.
+        await CheckSafetyAsync();
 
         // 4b. The real toolbar Settings button and both menus, opened and clicked as a user would.
         await CheckMenusAsync();
@@ -248,6 +254,36 @@ internal sealed class SelfTest
         Check(gdiAtQuarter < 0 || gdiEnd - gdiAtQuarter < 25, $"GDI handles stable: {gdiAtQuarter} → {gdiEnd}");
         Check(maxDelayAfterWarmup < 1000, $"UI stayed responsive: worst stall {maxDelayAfterWarmup:0} ms during dragging (limit 1000)");
         Log($"Detections run: {_overlay.Detections}, skipped as unchanged: {_overlay.SkippedUnchanged}, last detection took {_overlay.LastDetectMs:0} ms");
+    }
+
+    private async Task CheckSafetyAsync()
+    {
+        var pulse = _overlay.LastPulse;
+        Check(pulse.Count > 0 && pulse.SpeedMmPerSec == 25 && pulse.GainMmPerMv == 10 && _overlay.CurrentPulseWarning is null,
+            $"Standardisation pulse read as {pulse.SpeedMmPerSec?.ToString() ?? "?"} mm/s, {pulse.GainMmPerMv?.ToString() ?? "?"} mm/mV ({pulse.Count} seen), no warning");
+
+        // A tracing recorded at 50 mm/s (pulse twice as wide) must raise a warning...
+        _pulseWidth = 2;
+        ShowPattern(_box);
+        await WaitUntil(() => _overlay.CurrentPulseWarning is not null, TimeSpan.FromSeconds(5));
+        Check(_overlay.CurrentPulseWarning?.Contains("50 mm/s") == true, $"50 mm/s tracing raises a warning (\"{_overlay.CurrentPulseWarning ?? "none"}\")");
+        // ...and clear again on a standard tracing.
+        _pulseWidth = 1;
+        ShowPattern(_box);
+        await WaitUntil(() => _overlay.CurrentPulseWarning is null, TimeSpan.FromSeconds(5));
+        Check(_overlay.CurrentPulseWarning is null, "Warning clears on a standard tracing");
+
+        // Grid disappears under the window (blank page): readings must be flagged, then recover.
+        var blank = BitmapSource.Create(PatternW, PatternH, 96 * _scale, 96 * _scale, PixelFormats.Bgr32, null,
+            Enumerable.Repeat((byte)255, PatternW * PatternH * 4).ToArray(), PatternW * 4);
+        blank.Freeze();
+        var shown = _patternImage!.Source;
+        _patternImage.Source = blank;
+        await WaitUntil(() => _overlay.CalibrationStale, TimeSpan.FromSeconds(5));
+        Check(_overlay.CalibrationStale && _overlay.Layer.Unverified, "Grid lost: readings flagged as unverified");
+        _patternImage.Source = shown;
+        await WaitUntil(() => !_overlay.CalibrationStale, TimeSpan.FromSeconds(5));
+        Check(!_overlay.CalibrationStale && !_overlay.Layer.Unverified, "Grid found again: flag cleared");
     }
 
     private async Task CheckMenusAsync()
@@ -379,7 +415,7 @@ internal sealed class SelfTest
     private void Finish()
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"ECG Calipers self-test: {(_failures.Count == 0 ? "PASSED" : "FAILED")}  ({_seconds} s, {CrashLog.DisplayMode})");
+        sb.AppendLine($"ECG Calipers self-test: {(_failures.Count == 0 ? "PASSED" : "FAILED")}  ({_seconds} s)");
         sb.AppendLine(CrashLog.Describe());
         sb.AppendLine();
         foreach (var p in _passes) sb.AppendLine("PASS  " + p);

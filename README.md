@@ -60,6 +60,12 @@ Prefer Visual Studio? Open `EcgCalipers.sln`, set **EcgCalipers.App** as the sta
 - It re-measures when you move or resize the window, and every 1.5 s watches for a zoom change underneath.
   A manual calibration is never overwritten until you press R.
 - When it isn't confident, it says so and leaves you a caliper for manual calibration (K). It never guesses.
+- **Grid lost:** if the grid disappears from under the window (you scroll to another page, or something covers the ECG),
+  every reading is flagged with a `?` and an amber label, the QTc panel blanks, and copying is blocked until the grid is
+  found again or you calibrate manually.
+- **Speed and gain check:** when a standardisation pulse is in view, the app compares it with the ⚙ paper settings.
+  `✓ pulse` in the toolbar means they agree. If the pulse looks like 50 mm/s or a different gain, it warns you;
+  it never changes the calibration by itself.
 - ⚙ menu: paper speed (25/50 mm/s), gain (5/10/20 mm/mV), headline formula, tick marks, zoom watching.
 - The calipers are hidden from screenshots and screen sharing by default, which lets the app measure without flicker.
   To capture calipers for teaching, untick ⚙ → *Hide calipers from screenshots*; zoom watching pauses while it's off.
@@ -116,9 +122,9 @@ The grid detector (`src/EcgCalipers.Core/GridDetector.cs`) is plain C# with no O
 One large box = 200 msec and 0.5 mV at standard settings, so `pts per 1000 msec = 5 × large box`.
 
 ```
-src/EcgCalipers.Core     detector, calibration, caliper model, QTc maths (no Windows dependencies)
+src/EcgCalipers.Core     grid detector, pulse check, calibration, caliper model, QTc maths (no Windows dependencies)
 src/EcgCalipers.App      the WPF overlay: OverlayWindow, CaliperLayer, QtcPanel, CalibrationDialog, ScreenCapture
-tests/EcgCalipers.Tests  36 tests on QTc formulas, calibration and synthetic grids (incl. MUSE-style dotted), plus any images in samples/
+tests/EcgCalipers.Tests  44 tests on QTc formulas, calibration, synthetic grids (incl. MUSE-style dotted) and the pulse check, plus any images in samples/
 tools/EcgCalipers.Bench  runs the detector over a folder of screenshots
 samples/                 your own test tracings, kept local: git-ignored so they never reach GitHub
 ```
@@ -135,9 +141,9 @@ Ctrl+Shift+D copies the detector's view to the clipboard only when you ask; it m
 ## 7. Not done yet / known limits
 
 - **Stage 7** (R-peak detection to pre-place the RR caliper, suggested QT end) is not built. The caliper roles are in place for it.
-- The standardisation pulse is not yet used to cross-check speed and gain; set 50 mm/s or other gains in ⚙.
+- The speed and gain check needs a standardisation pulse inside the window, and assumes the usual pulse (200 msec wide,
+  1 mV tall). With no pulse in view there is no check: set 50 mm/s or other gains in ⚙.
 - Every build runs a self-test on a real Windows machine (`EcgCalipers.exe --selftest`): it opens a synthetic MUSE-style
   ECG, puts the overlay over it and checks calibration, see-through drawing, capture exclusion, zoom recalibration,
-  memory and handle stability, and responsiveness. The download link only updates when that passes.
-- The overlay draws in software (version 0.1 used the graphics card, which caused an "Insufficient memory" crash).
-  `EcgCalipers.exe --gpu` brings back the old drawing, for comparison only.
+  the speed warning, the grid-lost flag, the menus, memory and handle stability, and responsiveness. The download link only updates when that passes.
+- The overlay draws in software. Version 0.1 used the graphics card, which caused an "Insufficient memory" crash.
