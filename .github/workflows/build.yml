@@ -81,9 +81,13 @@ jobs:
             new=$(gh api "repos/$repo/releases/tags/latest-build" --jq '.assets[] | select(.name=="EcgCalipers-new.exe") | .id')
             if [ -n "$old" ]; then gh api -X DELETE "repos/$repo/releases/assets/$old"; fi
             gh api -X PATCH "repos/$repo/releases/assets/$new" -f name=EcgCalipers.exe >/dev/null
+            # The file is already swapped; the title, notes and tag are cosmetic, so retry and never fail on them.
+            for attempt in 1 2 3; do
+              if gh release edit latest-build --title "Latest build (${short})" --notes "$notes" --latest; then break; fi
+              echo "release edit failed (attempt $attempt)"; sleep 10
+            done
             git tag -f latest-build "$GITHUB_SHA"
-            git push -f origin latest-build
-            gh release edit latest-build --title "Latest build (${short})" --notes "$notes" --latest
+            git push -f origin latest-build || echo "could not move the tag"
           else
             gh release create latest-build publish/EcgCalipers.exe \
               --target "$GITHUB_SHA" --title "Latest build (${short})" --notes "$notes" --latest
