@@ -53,7 +53,7 @@ public static class Program
         string log = CrashLog.Write(e.Exception, fatal ? "fatal UI error" : "UI error");
         if (selfTest)
         {
-            SelfTest.Current?.Fail($"{e.Exception.GetType().Name}: {e.Exception.Message}");
+            SelfTest.Current?.Fail($"Unhandled UI error: {e.Exception}");
             if (fatal) app.Shutdown(3);
             return;
         }
