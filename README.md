@@ -4,11 +4,21 @@ A transparent, always-on-top caliper overlay for Windows. Open it over a MUSE tr
 measures the ECG grid underneath, calibrates itself and drops a caliper ready to use, with no dialogs.
 Press **Q** for an RR and a QT caliper with a live QTc panel (Bazett headline, the other three alongside).
 
+## Download and run (no setup)
+
+1. Download **[EcgCalipers.exe](https://github.com/atulkj/ecg-calipers/releases/latest/download/EcgCalipers.exe)**: the latest build, made automatically on every change.
+2. Double-click it. No installer, no admin rights, nothing else to install. To remove it, delete the file.
+3. If Windows says *Windows protected your PC*, click **More info → Run anyway** (the app isn't code-signed yet).
+4. Open an ECG in MUSE or a PDF, drag the overlay over it, and check that the blue edge ticks sit on the heavy grid lines.
+   Press **Q** for QTc, **F1** for all shortcuts, **Ctrl+Alt+E** to show or hide it.
+
+Building it yourself (below) is only needed if you want to change the code.
+
 Version 0.1, for local testing. It covers stages 1–6 of the build plan; stage 7 (auto-placing calipers on R waves) is not built yet.
 
 ---
 
-## 1. Build it (once, on any Windows 10/11 PC)
+## 1. Build it yourself (optional)
 
 1. Install the **.NET 10 SDK** from <https://dotnet.microsoft.com/download/dotnet/10.0>.
    No admin rights? The per-user `dotnet-install.ps1` script works too.

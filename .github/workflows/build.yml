@@ -1,0 +1,59 @@
+# Builds EcgCalipers.exe on Windows, runs the tests, and publishes it as the "Latest build" release.
+# Download link (stays the same for every build):
+#   https://github.com/atulkj/ecg-calipers/releases/latest/download/EcgCalipers.exe
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Test
+        run: dotnet run --project tests/EcgCalipers.Tests -c Release
+
+      - name: Build single-file exe
+        run: >
+          dotnet publish src/EcgCalipers.App -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true -o publish
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EcgCalipers-win-x64
+          path: publish/EcgCalipers.exe
+
+      - name: Publish "Latest build" release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          short=$(git rev-parse --short HEAD)
+          notes="Built from ${short} on $(date -u '+%Y-%m-%d %H:%M UTC').
+
+          **To run:** download EcgCalipers.exe and double-click it. No installer, no admin rights, nothing else to install.
+
+          Windows may say *Windows protected your PC* because the app isn't code-signed yet: click **More info → Run anyway**.
+
+          Shortcuts: T time caliper · A amplitude · Q QTc · 1–9 beats · M march-out · R re-detect · K manual calibrate · C copy · F1 help · Ctrl+Alt+E show/hide"
+          gh release delete latest-build --yes --cleanup-tag || true
+          gh release create latest-build publish/EcgCalipers.exe \
+            --target "$GITHUB_SHA" --title "Latest build (${short})" --notes "$notes" --latest
