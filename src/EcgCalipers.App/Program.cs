@@ -7,7 +7,7 @@ public static class Program
 {
     /// <summary>
     ///   EcgCalipers.exe                         normal use
-    ///   EcgCalipers.exe --compat                old-style layered window (only if the default misbehaves)
+    ///   EcgCalipers.exe --gpu                   draw with the graphics card (the setup that crashed in 0.1)
     ///   EcgCalipers.exe --selftest [sec] [dir]  open over a test ECG, stress it, write a report (used by the build)
     /// </summary>
     [STAThread]
@@ -28,15 +28,15 @@ public static class Program
         if (mutex is not null && !mutex.WaitOne(0)) return 0;
 
         var settings = selfTest ? new AppSettings { Left = 120, Top = 90, Width = 760, Height = 500 } : AppSettings.Load();
-        bool compat = args.Contains("--compat") || args.Contains("--layered") || (!selfTest && settings.CompatibilityMode);
-        CrashLog.DisplayMode = compat ? "compatibility mode" : "standard";
+        bool gpu = args.Contains("--gpu") || (!selfTest && settings.GpuRendering);
+        CrashLog.DisplayMode = gpu ? "GPU rendering" : "software rendering";
 
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
         app.DispatcherUnhandledException += (_, e) => OnUiException(app, e, selfTest);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => CrashLog.Write(e.ExceptionObject as Exception, "unhandled");
         TaskScheduler.UnobservedTaskException += (_, e) => { CrashLog.Write(e.Exception, "background task"); e.SetObserved(); };
 
-        var window = new OverlayWindow(settings, persistSettings: !selfTest, compatibilityMode: compat);
+        var window = new OverlayWindow(settings, persistSettings: !selfTest, gpuRendering: gpu);
         if (selfTest)
         {
             var test = new SelfTest(app, window, seconds, outDir);

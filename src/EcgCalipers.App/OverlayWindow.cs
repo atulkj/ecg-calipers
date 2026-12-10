@@ -17,11 +17,11 @@ namespace EcgCalipers.App;
 /// calibrated caliper, with no dialogs. It re-measures when moved, resized or when the zoom underneath
 /// changes, and falls back to manual calibration when it isn't confident.
 ///
-/// Transparency: by default the window is an ordinary (non-layered) window whose whole client area is
-/// handed to the Windows compositor (DWM) as "glass", so the tracing shows through, drawn by the GPU.
-/// The older layered-window approach (WPF AllowsTransparency) is kept only as a compatibility mode:
-/// it is slow on large or high-DPI windows and is a documented cause of WPF render-thread failures that
-/// surface as "Insufficient memory to continue the execution of the program".
+/// Transparency: a per-pixel-alpha layered window (WPF AllowsTransparency), which is the only approach
+/// that looks right on every PC (DWM "glass" picks up a tint when transparency effects are off, over
+/// remote desktop, etc.). With GPU rendering, layered windows are a documented cause of WPF render-thread
+/// failures reported as "Insufficient memory to continue the execution of the program", so the overlay
+/// renders in software by default: a few lines and labels cost little, and the GPU path is never used.
 /// </summary>
 public sealed class OverlayWindow : Window
 {
@@ -32,7 +32,7 @@ public sealed class OverlayWindow : Window
 
     private readonly AppSettings _settings;
     private readonly bool _persistSettings;
-    private readonly bool _compat;
+    private readonly bool _gpu;
     private readonly CaliperLayer _layer = new();
     private readonly QtcPanel _qtc = new();
     private readonly TextBlock _status = new();
@@ -72,15 +72,15 @@ public sealed class OverlayWindow : Window
     internal TimeSpan PollInterval { get => _pollTimer.Interval; set => _pollTimer.Interval = value; }
     internal Task RedetectAsync() => DetectAsync(DetectReason.Explicit);
 
-    public OverlayWindow(AppSettings settings, bool persistSettings, bool compatibilityMode)
+    public OverlayWindow(AppSettings settings, bool persistSettings, bool gpuRendering)
     {
         _settings = settings;
         _persistSettings = persistSettings;
-        _compat = compatibilityMode;
+        _gpu = gpuRendering;
 
         Title = "ECG Calipers";
         WindowStyle = WindowStyle.None;
-        AllowsTransparency = _compat;            // see class comment
+        AllowsTransparency = true;               // see class comment
         Background = Brushes.Transparent;
         Topmost = true;
         ResizeMode = ResizeMode.CanResize;
@@ -91,8 +91,7 @@ public sealed class OverlayWindow : Window
         {
             CaptionHeight = 0,
             ResizeBorderThickness = new Thickness(6),
-            // -1 = the whole client area is compositor "glass": transparent pixels show what's underneath.
-            GlassFrameThickness = _compat ? new Thickness(0) : new Thickness(-1),
+            GlassFrameThickness = new Thickness(0),
             CornerRadius = new CornerRadius(0),
             UseAeroCaptionButtons = false,
         });
@@ -142,8 +141,8 @@ public sealed class OverlayWindow : Window
         Grid.SetRow(toolbar, 0);
         root.Children.Add(toolbar);
 
-        // A layered window needs a nearly-invisible fill to receive clicks; a glass window gets them anyway.
-        _content.Background = _compat ? new SolidColorBrush(Color.FromArgb(1, 255, 255, 255)) : Brushes.Transparent;
+        // Alpha 1/255: invisible, but a layered window only receives clicks where it isn't fully transparent.
+        _content.Background = Frozen(Color.FromArgb(1, 255, 255, 255));
         _content.Children.Add(_layer);
         _content.Children.Add(_qtc);
         _bannerText.Foreground = Brushes.White;
@@ -246,15 +245,8 @@ public sealed class OverlayWindow : Window
         var source = HwndSource.FromHwnd(_hwnd);
         source?.AddHook(WndProc);
 
-        if (!_compat)
-        {
-            // Hand the whole client area to the compositor so transparent pixels show the tracing underneath.
-            if (source?.CompositionTarget is { } target) target.BackgroundColor = Colors.Transparent;
-            var margins = new NativeMethods.MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-            NativeMethods.DwmExtendFrameIntoClientArea(_hwnd, ref margins);
-            int none = NativeMethods.DWMSBT_NONE; // no Mica/Acrylic tint on Windows 11
-            NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_SYSTEMBACKDROP_TYPE, ref none, sizeof(int));
-        }
+        // Software rendering for this window: keeps the layered-window path off the GPU (see class comment).
+        if (!_gpu && source?.CompositionTarget is { } target) target.RenderMode = RenderMode.SoftwareOnly;
 
         if (_settings.HideFromScreenshots) SetCaptureExclusion(true);
 
@@ -713,10 +705,10 @@ public sealed class OverlayWindow : Window
             _settings.HideFromScreenshots = !_settings.HideFromScreenshots;
             SetCaptureExclusion(_settings.HideFromScreenshots);
         }));
-        menu.Items.Add(Check("Compatibility display mode (restart to apply)", _settings.CompatibilityMode, () =>
+        menu.Items.Add(Check("Draw with the graphics card (restart to apply; not recommended)", _settings.GpuRendering, () =>
         {
-            _settings.CompatibilityMode = !_settings.CompatibilityMode;
-            ShowBanner("Close and reopen ECG Calipers to switch display mode.");
+            _settings.GpuRendering = !_settings.GpuRendering;
+            ShowBanner("Close and reopen ECG Calipers to switch drawing mode.");
         }));
         menu.IsOpen = true;
     }
