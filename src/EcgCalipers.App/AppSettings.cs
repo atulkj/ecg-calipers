@@ -19,6 +19,10 @@ public sealed class AppSettings
     public QtcFormula Formula { get; set; } = QtcFormula.Bazett;
     public bool ShowTicks { get; set; } = true;
     public bool WatchZoom { get; set; } = true;
+    /// <summary>Keep the overlay out of screenshots and screen sharing (also lets it measure without flicker).</summary>
+    public bool HideFromScreenshots { get; set; } = true;
+    /// <summary>Old-style layered window. Slower; only for PCs where the default display mode misbehaves.</summary>
+    public bool CompatibilityMode { get; set; }
 
     public PaperSettings Paper => new(SpeedMmPerSec, GainMmPerMv);
 

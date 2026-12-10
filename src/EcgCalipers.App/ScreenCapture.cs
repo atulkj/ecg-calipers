@@ -13,7 +13,9 @@ internal static class ScreenCapture
         public int Stride => Width * 4;
     }
 
-    public static Frame? Capture(int x, int y, int width, int height)
+    /// <param name="reuse">A buffer from an earlier capture to reuse if it is the right size (avoids
+    /// allocating tens of MB on every zoom check).</param>
+    public static Frame? Capture(int x, int y, int width, int height, byte[]? reuse = null)
     {
         if (width <= 0 || height <= 0) return null;
         IntPtr screen = GetDC(IntPtr.Zero);
@@ -23,8 +25,8 @@ internal static class ScreenCapture
             mem = CreateCompatibleDC(screen);
             bmp = CreateCompatibleBitmap(screen, width, height);
             IntPtr old = SelectObject(mem, bmp);
-            // CAPTUREBLT includes other layered windows (some viewers use them). Our own window is
-            // kept out of the capture with SetWindowDisplayAffinity (see OverlayWindow.CaptureUnderneathAsync).
+            // CAPTUREBLT includes layered windows (some viewers use them). Our own window is kept out of
+            // the capture with SetWindowDisplayAffinity (see OverlayWindow). Safe to call off the UI thread.
             bool ok = BitBlt(mem, 0, 0, width, height, screen, x, y, SRCCOPY | CAPTUREBLT);
             SelectObject(mem, old);
             if (!ok) return null;
@@ -41,7 +43,7 @@ internal static class ScreenCapture
                     biCompression = 0,  // BI_RGB
                 },
             };
-            var buffer = new byte[width * height * 4];
+            var buffer = reuse is not null && reuse.Length == width * height * 4 ? reuse : new byte[width * height * 4];
             int lines = GetDIBits(mem, bmp, 0, (uint)height, buffer, ref bmi, DIB_RGB_COLORS);
             return lines == height ? new Frame(buffer, width, height) : null;
         }

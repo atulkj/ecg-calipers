@@ -69,12 +69,13 @@ public static class GridDetector
         options ??= new GridDetectorOptions();
         if (width < 40 || height < 40)
             return GridResult.NotFound(GridMode.None, "Window too small to find the grid.");
+        if (stride < width * 4 || bgra.Length < (long)stride * (height - 1) + width * 4)
+            throw new ArgumentException("Image buffer is smaller than width × height × 4.");
 
-        var (score, mode) = BuildScore(bgra, width, height, stride);
-        if (mode == GridMode.None || score is null)
+        var (col, row, mode) = BuildProfiles(bgra, width, height, stride);
+        if (mode == GridMode.None || col is null || row is null)
             return GridResult.NotFound(GridMode.None, "No grid found under the window.");
 
-        var (col, row) = Profiles(score, width, height);
         var ex = EstimateAxis(col, options);
         var ey = EstimateAxis(row, options);
         return Combine(mode, ex, ey, HighPassFor(col), HighPassFor(row), width, height, options);
@@ -82,81 +83,78 @@ public static class GridDetector
 
     // ================================================================ pixel scoring
 
-    internal static (float[]? score, GridMode mode) BuildScore(ReadOnlySpan<byte> bgra, int w, int h, int stride)
+    /// <summary>
+    /// Scores each pixel for "grid-ness" and sums the scores straight into a column profile and a row profile,
+    /// without keeping any per-pixel arrays (the screen capture is the only large buffer).
+    /// Colour grids: saturation (high on red/pink/green lines, ~0 on white paper and a black trace).
+    /// Grey grids: darkness relative to the paper; very dark pixels (trace, text) score zero.
+    /// </summary>
+    internal static (double[]? col, double[]? row, GridMode mode) BuildProfiles(ReadOnlySpan<byte> bgra, int w, int h, int stride)
     {
-        int n = w * h;
-        var lumHist = new int[256];
-        int colourCount = 0;
-        var lum = new byte[n];
-        var chroma = new byte[n];
-
+        long n = (long)w * h;
+        var lumHist = new long[256];
+        long colourCount = 0;
         for (int y = 0; y < h; y++)
         {
-            int row = y * stride;
-            for (int x = 0; x < w; x++)
+            var line = bgra.Slice(y * stride, w * 4);
+            for (int i = 0; i < line.Length; i += 4)
             {
-                int i = row + x * 4;
-                int b = bgra[i], g = bgra[i + 1], r = bgra[i + 2];
-                int mx = Math.Max(r, Math.Max(g, b));
-                int mn = Math.Min(r, Math.Min(g, b));
-                int l = (299 * r + 587 * g + 114 * b) / 1000;
-                int k = y * w + x;
-                lum[k] = (byte)l;
-                chroma[k] = (byte)(mx - mn);
-                lumHist[l]++;
+                int b = line[i], g = line[i + 1], r = line[i + 2];
+                int mx = Math.Max(r, Math.Max(g, b)), mn = Math.Min(r, Math.Min(g, b));
+                lumHist[(299 * r + 587 * g + 114 * b) / 1000]++;
                 if (mx - mn >= 20 && mx >= 120) colourCount++;
             }
         }
 
-        var score = new float[n];
+        var col = new double[w];
+        var row = new double[h];
         if (colourCount >= 0.01 * n)
         {
-            // Coloured grid: saturation is high on grid lines and ~0 on white paper and a black trace.
-            // Kept linear in line coverage so anti-aliasing doesn't bias line strength.
-            for (int k = 0; k < n; k++)
-                score[k] = chroma[k] >= 8 ? chroma[k] : 0f;
-            return (score, GridMode.Colour);
+            for (int y = 0; y < h; y++)
+            {
+                var line = bgra.Slice(y * stride, w * 4);
+                double rs = 0;
+                for (int x = 0, i = 0; x < w; x++, i += 4)
+                {
+                    int b = line[i], g = line[i + 1], r = line[i + 2];
+                    int c = Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b));
+                    if (c < 8) continue; // linear in line coverage, so anti-aliasing doesn't bias line strength
+                    col[x] += c;
+                    rs += c;
+                }
+                row[y] = rs;
+            }
+            return (col, row, GridMode.Colour);
         }
 
         // Grey grid: the paper is the most common bright luminance; lines are a little darker than it.
-        int bg = -1, best = 0, bright = 0;
+        int bg = -1;
+        long best = 0, bright = 0;
         for (int l = 100; l < 256; l++)
         {
             bright += lumHist[l];
             if (lumHist[l] > best) { best = lumHist[l]; bg = l; }
         }
-        if (bg < 0 || bright < 0.5 * n) return (null, GridMode.None);
+        if (bg < 0 || bright < 0.5 * n) return (null, null, GridMode.None);
 
-        int lineish = 0;
-        for (int k = 0; k < n; k++)
-        {
-            int l = lum[k];
-            int d = bg - l;
-            float s = (l < 80 || d < 4) ? 0f : d; // l < 80: trace or text, not grid
-            score[k] = s;
-            if (s >= 8) lineish++;
-        }
-        if (lineish < 0.01 * n) return (null, GridMode.None);
-        return (score, GridMode.Grey);
-    }
-
-    internal static (double[] col, double[] row) Profiles(float[] score, int w, int h)
-    {
-        var col = new double[w];
-        var row = new double[h];
+        long lineish = 0;
         for (int y = 0; y < h; y++)
         {
-            int o = y * w;
+            var line = bgra.Slice(y * stride, w * 4);
             double rs = 0;
-            for (int x = 0; x < w; x++)
+            for (int x = 0, i = 0; x < w; x++, i += 4)
             {
-                float s = score[o + x];
-                col[x] += s;
-                rs += s;
+                int l = (299 * line[i + 2] + 587 * line[i + 1] + 114 * line[i]) / 1000;
+                int d = bg - l;
+                if (l < 80 || d < 4) continue; // l < 80: trace or text, not grid
+                col[x] += d;
+                rs += d;
+                if (d >= 8) lineish++;
             }
             row[y] = rs;
         }
-        return (col, row);
+        if (lineish < 0.01 * n) return (null, null, GridMode.None);
+        return (col, row, GridMode.Grey);
     }
 
     // ================================================================ one axis
@@ -600,9 +598,8 @@ public static class GridDetectorDiagnostics
     /// <summary>Human-readable account of what each axis decided (the bench's --verbose flag).</summary>
     public static string Explain(ReadOnlySpan<byte> bgra, int width, int height, int stride)
     {
-        var (score, mode) = GridDetector.BuildScore(bgra, width, height, stride);
-        if (score is null) return $"mode {mode}: no grid-like pixels";
-        var (col, row) = GridDetector.Profiles(score, width, height);
+        var (col, row, mode) = GridDetector.BuildProfiles(bgra, width, height, stride);
+        if (col is null || row is null) return $"mode {mode}: no grid-like pixels";
         return $"mode {mode}\n  x: {GridDetector.ExplainAxis(col)}\n  y: {GridDetector.ExplainAxis(row)}";
     }
 }

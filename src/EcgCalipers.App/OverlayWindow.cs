@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -12,9 +13,15 @@ using EcgCalipers.Core;
 namespace EcgCalipers.App;
 
 /// <summary>
-/// The transparent, always-on-top overlay. On open it measures the ECG grid underneath and
-/// drops a calibrated caliper, with no dialogs. It re-measures when moved, resized or when the
-/// zoom underneath changes, and falls back to manual calibration when it isn't confident.
+/// The see-through, always-on-top overlay. On open it measures the ECG grid underneath and drops a
+/// calibrated caliper, with no dialogs. It re-measures when moved, resized or when the zoom underneath
+/// changes, and falls back to manual calibration when it isn't confident.
+///
+/// Transparency: by default the window is an ordinary (non-layered) window whose whole client area is
+/// handed to the Windows compositor (DWM) as "glass", so the tracing shows through, drawn by the GPU.
+/// The older layered-window approach (WPF AllowsTransparency) is kept only as a compatibility mode:
+/// it is slow on large or high-DPI windows and is a documented cause of WPF render-thread failures that
+/// surface as "Insufficient memory to continue the execution of the program".
 /// </summary>
 public sealed class OverlayWindow : Window
 {
@@ -23,29 +30,57 @@ public sealed class OverlayWindow : Window
     private const int HotkeyId = 0xEC6;
     private const uint HotkeyVk = 0x45; // E  (Ctrl+Alt+E)
 
-    private readonly AppSettings _settings = AppSettings.Load();
+    private readonly AppSettings _settings;
+    private readonly bool _persistSettings;
+    private readonly bool _compat;
     private readonly CaliperLayer _layer = new();
     private readonly QtcPanel _qtc = new();
     private readonly TextBlock _status = new();
     private readonly Border _banner = new();
     private readonly TextBlock _bannerText = new();
+    private readonly Grid _content = new();
     private readonly DispatcherTimer _bannerTimer = new() { Interval = TimeSpan.FromSeconds(7) };
     private readonly DispatcherTimer _pollTimer = new() { Interval = TimeSpan.FromSeconds(1.5) };
     private readonly DispatcherTimer _settleTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
 
+    private static readonly Brush StatusOk = Frozen(Color.FromRgb(0xCF, 0xD8, 0xDC));
+    private static readonly Brush StatusWarn = Frozen(Color.FromRgb(0xFF, 0xB7, 0x4D));
+
     private Calibration _cal = Calibration.None;
     private double _gridLx, _gridLy;          // last confident grid, in points
     private bool _detecting;
-    private bool _affinityWorks = true;
+    private bool _affinityWorks = true;       // SetWindowDisplayAffinity available (Windows 10 2004+)
+    private bool _excludedFromCapture;        // currently excluded (permanently, if HideFromScreenshots)
     private bool _hotkeyRegistered;
     private IntPtr _hwnd;
-    private ScreenCapture.Frame? _lastFrame;  // kept in memory only, for the Ctrl+Shift+D diagnostic
 
-    public OverlayWindow()
+    // Capture state, touched only by the single in-flight detection (guarded by _detecting).
+    private byte[]? _captureBuffer;
+    private ulong _lastHash;
+    private GridResult? _lastResult;
+
+    // Diagnostics (read by the self-test).
+    internal CaliperLayer Layer => _layer;
+    internal Calibration CurrentCalibration => _cal;
+    internal GridResult? LastResult => _lastResult;
+    internal ScreenCapture.Frame? LastFrame { get; private set; }
+    internal int Detections { get; private set; }
+    internal int SkippedUnchanged { get; private set; }
+    internal double LastDetectMs { get; private set; }
+    internal bool ExcludedFromCapture => _excludedFromCapture;
+    internal IntPtr Hwnd => _hwnd;
+    internal TimeSpan PollInterval { get => _pollTimer.Interval; set => _pollTimer.Interval = value; }
+    internal Task RedetectAsync() => DetectAsync(DetectReason.Explicit);
+
+    public OverlayWindow(AppSettings settings, bool persistSettings, bool compatibilityMode)
     {
+        _settings = settings;
+        _persistSettings = persistSettings;
+        _compat = compatibilityMode;
+
         Title = "ECG Calipers";
         WindowStyle = WindowStyle.None;
-        AllowsTransparency = true;
+        AllowsTransparency = _compat;            // see class comment
         Background = Brushes.Transparent;
         Topmost = true;
         ResizeMode = ResizeMode.CanResize;
@@ -56,7 +91,8 @@ public sealed class OverlayWindow : Window
         {
             CaptionHeight = 0,
             ResizeBorderThickness = new Thickness(6),
-            GlassFrameThickness = new Thickness(0),
+            // -1 = the whole client area is compositor "glass": transparent pixels show what's underneath.
+            GlassFrameThickness = _compat ? new Thickness(0) : new Thickness(-1),
             CornerRadius = new CornerRadius(0),
             UseAeroCaptionButtons = false,
         });
@@ -71,7 +107,7 @@ public sealed class OverlayWindow : Window
         _settleTimer.Tick += async (_, _) => { _settleTimer.Stop(); await DetectAsync(DetectReason.Settle); };
         _pollTimer.Tick += async (_, _) =>
         {
-            if (_settings.WatchZoom && _affinityWorks && !_layer.IsDragging && IsActiveOrVisible())
+            if (_settings.WatchZoom && _excludedFromCapture && !_layer.IsDragging && IsVisible && WindowState == WindowState.Normal)
                 await DetectAsync(DetectReason.Poll);
         };
 
@@ -106,15 +142,15 @@ public sealed class OverlayWindow : Window
         Grid.SetRow(toolbar, 0);
         root.Children.Add(toolbar);
 
-        // Alpha 1/255: invisible, but lets the window receive mouse clicks over the tracing.
-        var content = new Grid { Background = new SolidColorBrush(Color.FromArgb(1, 255, 255, 255)) };
-        content.Children.Add(_layer);
-        content.Children.Add(_qtc);
+        // A layered window needs a nearly-invisible fill to receive clicks; a glass window gets them anyway.
+        _content.Background = _compat ? new SolidColorBrush(Color.FromArgb(1, 255, 255, 255)) : Brushes.Transparent;
+        _content.Children.Add(_layer);
+        _content.Children.Add(_qtc);
         _bannerText.Foreground = Brushes.White;
         _bannerText.TextWrapping = TextWrapping.Wrap;
         _bannerText.FontSize = 13;
         _banner.Child = _bannerText;
-        _banner.Background = new SolidColorBrush(Color.FromArgb(235, 0x26, 0x32, 0x38));
+        _banner.Background = Frozen(Color.FromArgb(235, 0x26, 0x32, 0x38));
         _banner.CornerRadius = new CornerRadius(6);
         _banner.Padding = new Thickness(12, 8, 12, 8);
         _banner.Margin = new Thickness(0, 0, 0, 16);
@@ -123,13 +159,13 @@ public sealed class OverlayWindow : Window
         _banner.VerticalAlignment = VerticalAlignment.Bottom;
         _banner.Visibility = Visibility.Collapsed;
         _banner.IsHitTestVisible = false;
-        content.Children.Add(_banner);
-        Grid.SetRow(content, 1);
-        root.Children.Add(content);
+        _content.Children.Add(_banner);
+        Grid.SetRow(_content, 1);
+        root.Children.Add(_content);
 
         var outline = new Border
         {
-            BorderBrush = new SolidColorBrush(Color.FromArgb(190, 0x15, 0x65, 0xC0)),
+            BorderBrush = Frozen(Color.FromArgb(190, 0x15, 0x65, 0xC0)),
             BorderThickness = new Thickness(2),
             IsHitTestVisible = false,
         };
@@ -162,7 +198,7 @@ public sealed class OverlayWindow : Window
         left.Children.Add(ToolButton("Re-detect", "Measure the grid again (R)", async () => await DetectAsync(DetectReason.Explicit)));
         dock.Children.Add(left);
 
-        _status.Foreground = new SolidColorBrush(Color.FromRgb(0xCF, 0xD8, 0xDC));
+        _status.Foreground = StatusOk;
         _status.VerticalAlignment = VerticalAlignment.Center;
         _status.Margin = new Thickness(10, 0, 6, 0);
         _status.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -171,7 +207,7 @@ public sealed class OverlayWindow : Window
 
         var bar = new Border
         {
-            Background = new SolidColorBrush(Color.FromArgb(238, 0x26, 0x32, 0x38)),
+            Background = Frozen(Color.FromArgb(238, 0x26, 0x32, 0x38)),
             Padding = new Thickness(4, 3, 4, 3),
             Child = dock,
         };
@@ -207,9 +243,33 @@ public sealed class OverlayWindow : Window
     private void OnSourceInitialized()
     {
         _hwnd = new WindowInteropHelper(this).Handle;
-        HwndSource.FromHwnd(_hwnd)?.AddHook(WndProc);
+        var source = HwndSource.FromHwnd(_hwnd);
+        source?.AddHook(WndProc);
+
+        if (!_compat)
+        {
+            // Hand the whole client area to the compositor so transparent pixels show the tracing underneath.
+            if (source?.CompositionTarget is { } target) target.BackgroundColor = Colors.Transparent;
+            var margins = new NativeMethods.MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+            NativeMethods.DwmExtendFrameIntoClientArea(_hwnd, ref margins);
+            int none = NativeMethods.DWMSBT_NONE; // no Mica/Acrylic tint on Windows 11
+            NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_SYSTEMBACKDROP_TYPE, ref none, sizeof(int));
+        }
+
+        if (_settings.HideFromScreenshots) SetCaptureExclusion(true);
+
         _hotkeyRegistered = NativeMethods.RegisterHotKey(_hwnd, HotkeyId,
             NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, HotkeyVk);
+    }
+
+    /// <summary>Keeps this window out of screen captures (ours, screenshots, screen sharing).</summary>
+    internal bool SetCaptureExclusion(bool exclude)
+    {
+        if (_hwnd == IntPtr.Zero || !_affinityWorks) return false;
+        bool ok = NativeMethods.SetWindowDisplayAffinity(_hwnd, exclude ? NativeMethods.WDA_EXCLUDEFROMCAPTURE : NativeMethods.WDA_NONE);
+        if (!ok && exclude) _affinityWorks = false; // older Windows
+        _excludedFromCapture = ok && exclude;
+        return ok;
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -250,16 +310,18 @@ public sealed class OverlayWindow : Window
 
     private void OnClosing(object? sender, CancelEventArgs e)
     {
-        var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
-        _settings.Left = bounds.Left; _settings.Top = bounds.Top;
-        _settings.Width = bounds.Width; _settings.Height = bounds.Height;
-        _settings.Save();
+        if (_persistSettings)
+        {
+            var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
+            _settings.Left = bounds.Left; _settings.Top = bounds.Top;
+            _settings.Width = bounds.Width; _settings.Height = bounds.Height;
+            _settings.Save();
+        }
         if (_hotkeyRegistered) NativeMethods.UnregisterHotKey(_hwnd, HotkeyId);
         _pollTimer.Stop();
-        _lastFrame = null;
+        LastFrame = null;
+        _captureBuffer = null;
     }
-
-    private bool IsActiveOrVisible() => IsVisible && WindowState == WindowState.Normal;
 
     private void RestartSettle()
     {
@@ -284,15 +346,15 @@ public sealed class OverlayWindow : Window
             int w = (int)Math.Round(_layer.ActualWidth * dpi.DpiScaleX);
             int h = (int)Math.Round(_layer.ActualHeight * dpi.DpiScaleY);
 
-            var frame = await CaptureUnderneathAsync(x, y, w, h, reason);
-            if (frame is null)
+            var (frame, result, unchanged) = await CaptureAndDetectAsync(x, y, w, h, reason);
+            if (frame is null || result is null)
             {
                 if (reason is DetectReason.Startup or DetectReason.Explicit)
                     ShowBanner("Couldn't read the screen under the window. Calibrate manually: stretch a caliper over 5 large boxes and press K.");
                 return;
             }
-            _lastFrame = frame;
-            var result = await Task.Run(() => GridDetector.Detect(frame.Bgra, frame.Width, frame.Height, frame.Stride));
+            LastFrame = frame;
+            if (unchanged) return; // nothing under the window changed since the last check
             // Offset between the rounded capture origin and the layer's true origin (physical pixels).
             ApplyDetection(result, dpi, reason, x - origin.X, y - origin.Y);
         }
@@ -302,38 +364,65 @@ public sealed class OverlayWindow : Window
         }
     }
 
-    /// <summary>Captures the screen under the overlay without the overlay itself in it.</summary>
-    private async Task<ScreenCapture.Frame?> CaptureUnderneathAsync(int x, int y, int w, int h, DetectReason reason)
+    /// <summary>Captures the screen under the overlay (without the overlay in it) and measures the grid, off the UI thread.</summary>
+    private async Task<(ScreenCapture.Frame? frame, GridResult? result, bool unchanged)> CaptureAndDetectAsync(
+        int x, int y, int w, int h, DetectReason reason)
     {
-        if (_affinityWorks && _hwnd != IntPtr.Zero)
+        bool skipIfUnchanged = reason == DetectReason.Poll;
+        if (_excludedFromCapture)
+            return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged));
+
+        if (_affinityWorks && SetCaptureExclusion(true))
         {
-            // Exclude this window from screen capture (Windows 10 2004+) just for the moment of capture.
-            if (NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE))
+            // "Show calipers in screenshots" is on: exclude only for the moment of capture.
+            try
             {
-                try
-                {
-                    await Task.Delay(60); // let the compositor apply it
-                    return ScreenCapture.Capture(x, y, w, h);
-                }
-                finally
-                {
-                    NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_NONE);
-                }
+                await Task.Delay(60); // let the compositor apply it
+                return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged));
             }
-            _affinityWorks = false; // older Windows: fall back to hiding the window briefly
+            finally { SetCaptureExclusion(false); }
         }
-        if (reason == DetectReason.Poll) return null; // don't flicker every 1.5 s
-        double opacity = Opacity;
-        Opacity = 0;
+
+        // Older Windows without capture exclusion: hide our drawing briefly (never for the background check).
+        if (reason == DetectReason.Poll) return (null, null, false);
+        double opacity = _content.Opacity;
+        _content.Opacity = 0;
         try
         {
             await Task.Delay(90);
-            return ScreenCapture.Capture(x, y, w, h);
+            return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged));
         }
-        finally
+        finally { _content.Opacity = opacity; }
+    }
+
+    private (ScreenCapture.Frame?, GridResult?, bool) CaptureAndDetect(int x, int y, int w, int h, bool skipIfUnchanged)
+    {
+        var frame = ScreenCapture.Capture(x, y, w, h, _captureBuffer);
+        if (frame is null) return (null, null, false);
+        _captureBuffer = frame.Bgra;
+
+        ulong hash = QuickHash(frame.Bgra);
+        if (skipIfUnchanged && hash == _lastHash && _lastResult is not null)
         {
-            Opacity = opacity;
+            SkippedUnchanged++;
+            return (frame, _lastResult, true);
         }
+        _lastHash = hash;
+
+        var sw = Stopwatch.StartNew();
+        var result = GridDetector.Detect(frame.Bgra, frame.Width, frame.Height, frame.Stride);
+        LastDetectMs = sw.Elapsed.TotalMilliseconds;
+        Detections++;
+        _lastResult = result;
+        return (frame, result, false);
+    }
+
+    /// <summary>Cheap fingerprint of a frame (every 13th byte), to skip re-measuring an unchanged screen.</summary>
+    private static ulong QuickHash(byte[] data)
+    {
+        ulong h = 14695981039346656037UL;
+        for (int i = 0; i < data.Length; i += 13) h = (h ^ data[i]) * 1099511628211UL;
+        return h ^ (ulong)data.Length;
     }
 
     private void ApplyDetection(GridResult r, DpiScale dpi, DetectReason reason, double offX, double offY)
@@ -491,7 +580,7 @@ public sealed class OverlayWindow : Window
     /// <summary>Diagnostic: puts exactly what the detector saw on the clipboard (memory only, nothing saved).</summary>
     private void CopyDetectorView()
     {
-        if (_lastFrame is not { } f) { ShowBanner("Nothing captured yet. Press R first."); return; }
+        if (LastFrame is not { } f) { ShowBanner("Nothing captured yet. Press R first."); return; }
         var bmp = BitmapSource.Create(f.Width, f.Height, 96, 96, PixelFormats.Bgr32, null, f.Bgra, f.Stride);
         try
         {
@@ -522,8 +611,10 @@ public sealed class OverlayWindow : Window
             CalibrationSource.Manual => "",
             _ => "  · press R to detect or K to calibrate",
         };
-        _status.Text = $"{_cal.Describe()}{state}   ·   {paper}";
-        _status.Foreground = new SolidColorBrush(_cal.HasTime ? Color.FromRgb(0xCF, 0xD8, 0xDC) : Color.FromRgb(0xFF, 0xB7, 0x4D));
+        string text = $"{_cal.Describe()}{state}   ·   {paper}";
+        if (_status.Text != text) _status.Text = text;
+        var brush = _cal.HasTime ? StatusOk : StatusWarn;
+        if (_status.Foreground != brush) _status.Foreground = brush;
     }
 
     private void ShowBanner(string text, double seconds = 7)
@@ -588,7 +679,8 @@ public sealed class OverlayWindow : Window
             "Ctrl+Shift+D copy what the detector saw (diagnostic)\n" +
             hotkey + "\n\n" +
             "Drag bars to resize, the crossbar or label to move. Drag the window by its toolbar; resize from any edge.\n" +
-            "Nothing is saved or sent anywhere; screen captures stay in memory.",
+            "Nothing is sent anywhere; screen captures stay in memory. Errors are logged (technical details only) to\n" +
+            CrashLog.PathName,
             "ECG Calipers: shortcuts", MessageBoxButton.OK, MessageBoxImage.None);
     }
 
@@ -616,6 +708,16 @@ public sealed class OverlayWindow : Window
         menu.Items.Add(new Separator());
         menu.Items.Add(Check("Show grid tick marks", _settings.ShowTicks, () => { _settings.ShowTicks = !_settings.ShowTicks; _layer.ShowTicks = _settings.ShowTicks; }));
         menu.Items.Add(Check("Recalibrate when zoom changes", _settings.WatchZoom, () => _settings.WatchZoom = !_settings.WatchZoom));
+        menu.Items.Add(Check("Hide calipers from screenshots (needed for zoom watching)", _settings.HideFromScreenshots, () =>
+        {
+            _settings.HideFromScreenshots = !_settings.HideFromScreenshots;
+            SetCaptureExclusion(_settings.HideFromScreenshots);
+        }));
+        menu.Items.Add(Check("Compatibility display mode (restart to apply)", _settings.CompatibilityMode, () =>
+        {
+            _settings.CompatibilityMode = !_settings.CompatibilityMode;
+            ShowBanner("Close and reopen ECG Calipers to switch display mode.");
+        }));
         menu.IsOpen = true;
     }
 
@@ -633,5 +735,12 @@ public sealed class OverlayWindow : Window
         else if (_cal.TimeSource == CalibrationSource.Manual)
             ShowBanner("Manual calibration is in msec, so paper speed doesn't change it. Press R to use the grid instead.");
         UpdateReadouts();
+    }
+
+    private static SolidColorBrush Frozen(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
     }
 }

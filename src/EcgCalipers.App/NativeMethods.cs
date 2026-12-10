@@ -52,6 +52,28 @@ internal static class NativeMethods
     public static extern int GetDIBits(IntPtr hdc, IntPtr hbmp, uint start, uint lines,
         [Out] byte[] bits, ref BITMAPINFO bmi, uint usage);
 
+    // ---- DWM: let the compositor do the see-through drawing (no layered window)
+    public const int DWMWA_SYSTEMBACKDROP_TYPE = 38; // Windows 11 22H2+
+    public const int DWMSBT_NONE = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MARGINS { public int Left, Right, Top, Bottom; }
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS margins);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attribute, ref int value, int size);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmIsCompositionEnabled(out bool enabled);
+
+    // ---- resource counters for diagnostics
+    public const uint GR_GDIOBJECTS = 0, GR_USEROBJECTS = 1;
+
+    [DllImport("user32.dll")]
+    public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
+
     [StructLayout(LayoutKind.Sequential)]
     public struct BITMAPINFOHEADER
     {
