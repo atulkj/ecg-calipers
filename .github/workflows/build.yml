@@ -42,7 +42,7 @@ jobs:
 
       # Opens the app over a synthetic MUSE-style ECG and works it hard: calibration accuracy, see-through
       # drawing, capture exclusion, zoom-change recalibration, memory/GDI stability, UI responsiveness.
-      - name: Self-test (software rendering, the default)
+      - name: Self-test
         timeout-minutes: 6
         shell: pwsh
         run: |
@@ -50,24 +50,11 @@ jobs:
           if (Test-Path selftest\report.txt) { Get-Content selftest\report.txt } else { "No report written" }
           exit $p.ExitCode
 
-      - name: Self-test (GPU rendering, the old setup, for comparison)
-        if: success() || failure()
-        continue-on-error: true
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          if (-not (Test-Path publish\EcgCalipers.exe)) { exit 0 }
-          $p = Start-Process -FilePath "publish\EcgCalipers.exe" -ArgumentList "--selftest","60","selftest-gpu","--gpu" -PassThru -Wait
-          if (Test-Path selftest-gpu\report.txt) { Get-Content selftest-gpu\report.txt } else { "No report written" }
-          exit $p.ExitCode
-
       - uses: actions/upload-artifact@v4
         if: success() || failure()
         with:
           name: selftest-results
-          path: |
-            selftest
-            selftest-gpu
+          path: selftest
           if-no-files-found: ignore
 
       - name: Publish "Latest build" release
@@ -84,6 +71,20 @@ jobs:
           Windows may say *Windows protected your PC* because the app isn't code-signed yet: click **More info → Run anyway**.
 
           Shortcuts: T time caliper · A amplitude · Q QTc · 1–9 beats · M march-out · R re-detect · K manual calibrate · C copy · F1 help · Ctrl+Alt+E show/hide"
-          gh release delete latest-build --yes --cleanup-tag || true
-          gh release create latest-build publish/EcgCalipers.exe \
-            --target "$GITHUB_SHA" --title "Latest build (${short})" --notes "$notes" --latest
+          repo="$GITHUB_REPOSITORY"
+          if gh api "repos/$repo/releases/tags/latest-build" >/dev/null 2>&1; then
+            # Swap the file in place so the download link never goes missing: upload under a temporary
+            # name, remove the old file, rename the new one.
+            cp publish/EcgCalipers.exe publish/EcgCalipers-new.exe
+            gh release upload latest-build publish/EcgCalipers-new.exe --clobber
+            old=$(gh api "repos/$repo/releases/tags/latest-build" --jq '.assets[] | select(.name=="EcgCalipers.exe") | .id')
+            new=$(gh api "repos/$repo/releases/tags/latest-build" --jq '.assets[] | select(.name=="EcgCalipers-new.exe") | .id')
+            if [ -n "$old" ]; then gh api -X DELETE "repos/$repo/releases/assets/$old"; fi
+            gh api -X PATCH "repos/$repo/releases/assets/$new" -f name=EcgCalipers.exe >/dev/null
+            git tag -f latest-build "$GITHUB_SHA"
+            git push -f origin latest-build
+            gh release edit latest-build --title "Latest build (${short})" --notes "$notes" --latest
+          else
+            gh release create latest-build publish/EcgCalipers.exe \
+              --target "$GITHUB_SHA" --title "Latest build (${short})" --notes "$notes" --latest
+          fi

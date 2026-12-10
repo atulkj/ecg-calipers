@@ -28,6 +28,14 @@ public sealed class CaliperLayer : FrameworkElement
         set { _calibration = value; InvalidateVisual(); }
     }
 
+    private bool _unverified;
+    /// <summary>The calibration can't currently be confirmed (grid lost): readings are flagged with "?".</summary>
+    public bool Unverified
+    {
+        get => _unverified;
+        set { if (_unverified != value) { _unverified = value; InvalidateVisual(); } }
+    }
+
     private bool _showTicks = true;
     public bool ShowTicks { get => _showTicks; set { _showTicks = value; InvalidateVisual(); } }
 
@@ -250,9 +258,7 @@ public sealed class CaliperLayer : FrameworkElement
     {
         double interval = c.Span / c.Beats;
         if (interval < 3) return;
-        var pen = new Pen(new SolidColorBrush(Color.FromArgb(150, ColourOf(c).R, ColourOf(c).G, ColourOf(c).B)), 1)
-        { DashStyle = DashStyles.Dash };
-        pen.Freeze();
+        var pen = ToolsFor(ColourOf(c)).March;
         double start = c.Low - Math.Floor(c.Low / interval) * interval;
         for (double x = start; x <= w; x += interval)
         {
@@ -264,13 +270,12 @@ public sealed class CaliperLayer : FrameworkElement
     private void DrawCaliper(DrawingContext dc, Caliper c, double w, double h, double pxPerDip)
     {
         bool sel = c == Selected;
-        var colour = ColourOf(c);
-        var brush = new SolidColorBrush(colour); brush.Freeze();
-        var pen = new Pen(brush, sel ? 1.6 : 1.2); pen.Freeze();
-        var heavyPen = new Pen(brush, 2.4); heavyPen.Freeze();
-        Pen BarPen(CaliperPart part) => sel && SelectedPart == part ? heavyPen : pen;
+        var tools = ToolsFor(ColourOf(c));
+        var brush = tools.Brush;
+        var pen = sel ? tools.Selected : tools.Normal;
+        Pen BarPen(CaliperPart part) => sel && SelectedPart == part ? tools.Heavy : pen;
 
-        string text = c.Label(Calibration);
+        string text = Unverified ? "? " + c.Label(Calibration) : c.Label(Calibration);
         var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, LabelFace, 12.5, brush, pxPerDip);
 
         if (c.Kind == CaliperKind.Time)
@@ -310,7 +315,7 @@ public sealed class CaliperLayer : FrameworkElement
     private void DrawLabel(DrawingContext dc, Caliper c, FormattedText ft, double x, double y, Pen border)
     {
         var r = new Rect(x - 5, y - 2, ft.Width + 10, ft.Height + 4);
-        dc.DrawRoundedRectangle(LabelBack, border, r, 4, 4);
+        dc.DrawRoundedRectangle(Unverified ? UnverifiedBack : LabelBack, Unverified ? UnverifiedPen : border, r, 4, 4);
         dc.DrawText(ft, new Point(x, y));
         _labelRects[c] = r;
     }
@@ -323,6 +328,23 @@ public sealed class CaliperLayer : FrameworkElement
             CaliperRole.QT => Color.FromRgb(0xAD, 0x14, 0x57), // magenta
             _ => Color.FromRgb(0x15, 0x65, 0xC0),              // blue
         };
+
+    private static readonly Brush UnverifiedBack = Freeze(new SolidColorBrush(Color.FromArgb(240, 0xFF, 0xF3, 0xCD)));
+    private static readonly Pen UnverifiedPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromRgb(0xE6, 0x51, 0x00))), 1.6) { DashStyle = DashStyles.Dash });
+
+    /// <summary>Brushes and pens per caliper colour, made once (dragging redraws many times a second).</summary>
+    private sealed record Tools(Brush Brush, Pen Normal, Pen Selected, Pen Heavy, Pen March);
+    private static readonly Dictionary<Color, Tools> ToolCache = new();
+
+    private static Tools ToolsFor(Color colour)
+    {
+        if (ToolCache.TryGetValue(colour, out var t)) return t;
+        var brush = Freeze(new SolidColorBrush(colour));
+        var faint = Freeze(new SolidColorBrush(Color.FromArgb(150, colour.R, colour.G, colour.B)));
+        t = new Tools(brush, Freeze(new Pen(brush, 1.2)), Freeze(new Pen(brush, 1.6)), Freeze(new Pen(brush, 2.4)),
+                      Freeze(new Pen(faint, 1) { DashStyle = DashStyles.Dash }));
+        return ToolCache[colour] = t;
+    }
 
     private static T Freeze<T>(T f) where T : Freezable { f.Freeze(); return f; }
 }

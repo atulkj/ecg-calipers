@@ -94,38 +94,30 @@ public static class GridDetector
         long n = (long)w * h;
         var lumHist = new long[256];
         long colourCount = 0;
+        var col = new double[w];
+        var row = new double[h];
+        // One pass gathers the luminance histogram and, optimistically, the colour (saturation) profiles.
         for (int y = 0; y < h; y++)
         {
             var line = bgra.Slice(y * stride, w * 4);
-            for (int i = 0; i < line.Length; i += 4)
+            double rs = 0;
+            for (int x = 0, i = 0; x < w; x++, i += 4)
             {
                 int b = line[i], g = line[i + 1], r = line[i + 2];
-                int mx = Math.Max(r, Math.Max(g, b)), mn = Math.Min(r, Math.Min(g, b));
+                int mx = Math.Max(r, Math.Max(g, b)), c = mx - Math.Min(r, Math.Min(g, b));
                 lumHist[(299 * r + 587 * g + 114 * b) / 1000]++;
-                if (mx - mn >= 20 && mx >= 120) colourCount++;
+                if (c < 8) continue; // linear in line coverage above this, so anti-aliasing doesn't bias line strength
+                col[x] += c;
+                rs += c;
+                if (c >= 20 && mx >= 120) colourCount++;
             }
+            row[y] = rs;
         }
+        if (colourCount >= 0.01 * n) return (col, row, GridMode.Colour);
 
-        var col = new double[w];
-        var row = new double[h];
-        if (colourCount >= 0.01 * n)
-        {
-            for (int y = 0; y < h; y++)
-            {
-                var line = bgra.Slice(y * stride, w * 4);
-                double rs = 0;
-                for (int x = 0, i = 0; x < w; x++, i += 4)
-                {
-                    int b = line[i], g = line[i + 1], r = line[i + 2];
-                    int c = Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b));
-                    if (c < 8) continue; // linear in line coverage, so anti-aliasing doesn't bias line strength
-                    col[x] += c;
-                    rs += c;
-                }
-                row[y] = rs;
-            }
-            return (col, row, GridMode.Colour);
-        }
+        // Not a coloured grid: score by darkness instead (second pass).
+        Array.Clear(col);
+        Array.Clear(row);
 
         // Grey grid: the paper is the most common bright luminance; lines are a little darker than it.
         int bg = -1;

@@ -33,12 +33,10 @@ internal static class CrashLog
         uint gdi = NativeMethods.GetGuiResources(p.Handle, NativeMethods.GR_GDIOBJECTS);
         uint user = NativeMethods.GetGuiResources(p.Handle, NativeMethods.GR_USEROBJECTS);
         string version = typeof(CrashLog).Assembly.GetName().Version?.ToString() ?? "?";
-        return $"ECG Calipers {version} ({DisplayMode}), {System.Runtime.InteropServices.RuntimeInformation.OSDescription}, " +
+        return $"ECG Calipers {version}, {System.Runtime.InteropServices.RuntimeInformation.OSDescription}, " +
                $"private {p.PrivateMemorySize64 >> 20} MB, managed {GC.GetTotalMemory(false) >> 20} MB, " +
                $"GDI {gdi}, USER {user}, handles {p.HandleCount}";
     }
-
-    public static string DisplayMode { get; set; } = "standard";
 
     /// <summary>WPF reports render-thread failures (GPU/GDI resources) as OutOfMemoryException; the window can't recover.</summary>
     public static bool IsFatal(Exception ex) =>

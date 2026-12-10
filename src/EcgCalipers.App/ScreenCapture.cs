@@ -13,6 +13,25 @@ internal static class ScreenCapture
         public int Stride => Width * 4;
     }
 
+    /// <summary>
+    /// A cheap fingerprint of the area: two thin horizontal and two thin vertical strips. Any zoom change
+    /// or scroll moves grid lines across at least one of them, at a small fraction of a full capture's cost.
+    /// </summary>
+    public static ulong Fingerprint(int x, int y, int width, int height)
+    {
+        ulong h = 14695981039346656037UL;
+        void Mix(Frame? f)
+        {
+            if (f is null) { h ^= 0x9E3779B97F4A7C15UL; return; }
+            foreach (byte b in f.Bgra) h = (h ^ b) * 1099511628211UL;
+        }
+        Mix(Capture(x, y + height / 3, width, 2));
+        Mix(Capture(x, y + 2 * height / 3, width, 2));
+        Mix(Capture(x + width / 3, y, 2, height));
+        Mix(Capture(x + 2 * width / 3, y, 2, height));
+        return h;
+    }
+
     /// <param name="reuse">A buffer from an earlier capture to reuse if it is the right size (avoids
     /// allocating tens of MB on every zoom check).</param>
     public static Frame? Capture(int x, int y, int width, int height, byte[]? reuse = null)

@@ -70,6 +70,9 @@ foreach (var f in files)
     else { verdict = "FAIL (not found)"; fail++; }
 
     Console.WriteLine($"{Trunc(name, 34),-34} {r.Mode,-6} {r.LargeBoxX,7:0.000} {r.LargeBoxY,7:0.000} {pts,9:0.0} {(expected?.ToString("0.0") ?? "-"),9} {err,7} {r.Confidence,5:0.00}  {verdict}  [{sw.ElapsedMilliseconds} ms]");
+    var pulse = new PulseDetector().Detect(img.Bgra, img.Width, img.Height, img.Stride, r);
+    Console.WriteLine(pulse.Count == 0 ? "    pulse: none seen"
+        : $"    pulse: {pulse.Count} seen, speed {(pulse.SpeedMmPerSec?.ToString("0") ?? "mixed")} mm/s, gain {(pulse.GainMmPerMv?.ToString("0") ?? "mixed")} mm/mV");
     if (verbose) Console.WriteLine("    " + GridDetectorDiagnostics.Explain(img.Bgra, img.Width, img.Height, img.Stride).Replace("\n", "\n    "));
     if (!r.IsConfident()) Console.WriteLine($"    {r.Message}  x: {r.X.Note}; y: {r.Y.Note}");
 }

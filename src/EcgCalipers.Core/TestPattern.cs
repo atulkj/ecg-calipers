@@ -26,7 +26,11 @@ public sealed record GridSpec(
 /// </summary>
 public static class TestPattern
 {
-    public static byte[] Render(int w, int h, double box, double phx, double phy, GridSpec s, Random rng, bool trace = true)
+    /// <param name="pulseWidthBoxes">Standardisation pulse width in large boxes (1 = 25 mm/s, 2 = 50 mm/s); 0 = none.</param>
+    /// <param name="pulseHeightBoxes">Pulse height in large boxes (2 = 10 mm/mV, 1 = 5, 4 = 20).</param>
+    /// <param name="pulseX">Where each row's pulse starts, in pixels.</param>
+    public static byte[] Render(int w, int h, double box, double phx, double phy, GridSpec s, Random rng, bool trace = true,
+        double pulseWidthBoxes = 0, double pulseHeightBoxes = 2, int pulseX = 30)
     {
         var (heavyX, fineX) = Coverage(w, box, phx, s);
         var (heavyY, fineY) = Coverage(h, box, phy, s);
@@ -48,7 +52,7 @@ public static class TestPattern
                 img[i + 3] = 255;
             }
 
-        if (trace) DrawTrace(img, w, h, box);
+        if (trace) DrawTrace(img, w, h, box, pulseWidthBoxes, pulseHeightBoxes, pulseX);
         if (s.Blur > 0) img = BoxBlur(img, w, h, s.Blur);
         if (s.Noise > 0)
             for (int i = 0; i < img.Length; i++)
@@ -78,22 +82,37 @@ public static class TestPattern
         return (heavy, fine);
     }
 
-    /// <summary>Three rows of baseline with a QRS spike and T wave every 800 ms (25 mm/s).</summary>
-    private static void DrawTrace(byte[] img, int w, int h, double box)
+    /// <summary>Three rows: optional standardisation pulse, then baseline with a QRS spike and T wave every 800 ms.</summary>
+    private static void DrawTrace(byte[] img, int w, int h, double box, double pulseW, double pulseH, int pulseX)
     {
+        void Dot(int x, int y)
+        {
+            if (x < 0 || y < 0 || x >= w || y >= h) return;
+            int i = (y * w + x) * 4;
+            img[i] = img[i + 1] = img[i + 2] = 0;
+        }
         double pxPerMs = box / 200;
         for (int row = 1; row <= 3; row++)
         {
-            double baseY = h * row / 4.0;
-            int prevY = (int)baseY;
-            for (int x = 0; x < w; x++)
+            int baseY = (int)(h * row / 4.0);
+            int start = 0;
+            if (pulseW > 0)
             {
-                double tms = x / pxPerMs % 800;
+                int x1 = pulseX, x2 = pulseX + (int)Math.Round(pulseW * box), top = baseY - (int)Math.Round(pulseH * box);
+                for (int x = x1 - (int)(0.5 * box); x <= x1; x++) Dot(x, baseY);
+                for (int y = top; y <= baseY; y++) { Dot(x1, y); Dot(x2, y); }
+                for (int x = x1; x <= x2; x++) Dot(x, top);
+                start = x2 + (int)(0.5 * box);
+                for (int x = x2; x < start; x++) Dot(x, baseY);
+            }
+            int prevY = baseY;
+            for (int x = start; x < w; x++)
+            {
+                double tms = ((x - start) / pxPerMs + 300) % 800; // begin mid-baseline, not on a QRS
                 double v = tms < 40 ? Math.Sin(tms / 40 * Math.PI) * 2.2 * box
                          : tms > 250 && tms < 400 ? Math.Sin((tms - 250) / 150 * Math.PI) * 0.4 * box : 0;
                 int yy = (int)(baseY - v);
-                for (int y = Math.Min(prevY, yy); y <= Math.Max(prevY, yy); y++)
-                    if (y >= 0 && y < h) { int i = (y * w + x) * 4; img[i] = img[i + 1] = img[i + 2] = 0; }
+                for (int y = Math.Min(prevY, yy); y <= Math.Max(prevY, yy); y++) Dot(x, y);
                 prevY = yy;
             }
         }

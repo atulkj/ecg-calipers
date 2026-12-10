@@ -21,9 +21,9 @@ namespace EcgCalipers.App;
 /// that looks right on every PC (DWM "glass" picks up a tint when transparency effects are off, over
 /// remote desktop, etc.). With GPU rendering, layered windows are a documented cause of WPF render-thread
 /// failures reported as "Insufficient memory to continue the execution of the program", so the overlay
-/// renders in software by default: a few lines and labels cost little, and the GPU path is never used.
+/// always renders in software: a few lines and labels cost little, and the GPU path is never used.
 /// </summary>
-public sealed class OverlayWindow : Window
+public sealed partial class OverlayWindow : Window
 {
     private enum DetectReason { Startup, Explicit, Settle, Poll }
 
@@ -32,7 +32,6 @@ public sealed class OverlayWindow : Window
 
     private readonly AppSettings _settings;
     private readonly bool _persistSettings;
-    private readonly bool _gpu;
     private readonly CaliperLayer _layer = new();
     private readonly QtcPanel _qtc = new();
     private readonly TextBlock _status = new();
@@ -57,8 +56,15 @@ public sealed class OverlayWindow : Window
 
     // Capture state, touched only by the single in-flight detection (guarded by _detecting).
     private byte[]? _captureBuffer;
-    private ulong _lastHash;
+    private ulong _lastPrint;
     private GridResult? _lastResult;
+    private readonly PulseDetector _pulseDetector = new();
+
+    private DetectReason? _pending;           // a request that arrived while a check was in flight
+    private int _unchangedStreak, _pollTick;  // back off the zoom check when the screen is static
+    private bool _stale;                      // auto calibration whose grid is no longer under the window
+    private PulseCheck _lastPulse = PulseCheck.None;
+    private string? _lastPulseWarning;
 
     // Diagnostics (read by the self-test).
     internal CaliperLayer Layer => _layer;
@@ -73,14 +79,17 @@ public sealed class OverlayWindow : Window
     internal TimeSpan PollInterval { get => _pollTimer.Interval; set => _pollTimer.Interval = value; }
     internal Task RedetectAsync() => DetectAsync(DetectReason.Explicit);
     internal Button? SettingsButton => _settingsButton;
+    internal bool IsDetecting => _detecting;
+    internal bool CalibrationStale => _stale;
+    internal PulseCheck LastPulse => _lastPulse;
+    internal string? CurrentPulseWarning => _lastPulseWarning;
     internal ContextMenu? OpenMenu { get; private set; }
     internal void OpenCaliperMenu(Caliper c) => ShowCaliperMenu(c);
 
-    public OverlayWindow(AppSettings settings, bool persistSettings, bool gpuRendering)
+    public OverlayWindow(AppSettings settings, bool persistSettings)
     {
         _settings = settings;
         _persistSettings = persistSettings;
-        _gpu = gpuRendering;
 
         Title = "ECG Calipers";
         WindowStyle = WindowStyle.None;
@@ -113,8 +122,10 @@ public sealed class OverlayWindow : Window
         _settleTimer.Tick += async (_, _) => { _settleTimer.Stop(); await DetectAsync(DetectReason.Settle); };
         _pollTimer.Tick += async (_, _) =>
         {
-            if (_settings.WatchZoom && _excludedFromCapture && !_layer.IsDragging && IsVisible && WindowState == WindowState.Normal)
-                await DetectAsync(DetectReason.Poll);
+            if (!_settings.WatchZoom || !_excludedFromCapture || _layer.IsDragging || !IsVisible || WindowState != WindowState.Normal) return;
+            // Nothing has changed for a while (about 30 s): check a third as often until something does.
+            if (_unchangedStreak >= 20 && ++_pollTick % 3 != 0) return;
+            await DetectAsync(DetectReason.Poll);
         };
 
         SourceInitialized += (_, _) => OnSourceInitialized();
@@ -252,7 +263,7 @@ public sealed class OverlayWindow : Window
         source?.AddHook(WndProc);
 
         // Software rendering for this window: keeps the layered-window path off the GPU (see class comment).
-        if (!_gpu && source?.CompositionTarget is { } target) target.RenderMode = RenderMode.SoftwareOnly;
+        if (source?.CompositionTarget is { } target) target.RenderMode = RenderMode.SoftwareOnly;
 
         if (_settings.HideFromScreenshots) SetCaptureExclusion(true);
 
@@ -326,453 +337,5 @@ public sealed class OverlayWindow : Window
         if (!IsLoaded) return;
         _settleTimer.Stop();
         _settleTimer.Start();
-    }
-
-    // ================================================================ grid detection
-
-    private async Task DetectAsync(DetectReason reason)
-    {
-        if (_detecting || !IsLoaded || WindowState == WindowState.Minimized) return;
-        if (_layer.ActualWidth < 40 || _layer.ActualHeight < 40) return;
-        _detecting = true;
-        try
-        {
-            var dpi = VisualTreeHelper.GetDpi(this);
-            // Per-monitor DPI aware, so PointToScreen gives physical pixels.
-            var origin = _layer.PointToScreen(new Point(0, 0));
-            int x = (int)Math.Round(origin.X), y = (int)Math.Round(origin.Y);
-            int w = (int)Math.Round(_layer.ActualWidth * dpi.DpiScaleX);
-            int h = (int)Math.Round(_layer.ActualHeight * dpi.DpiScaleY);
-
-            var (frame, result, unchanged) = await CaptureAndDetectAsync(x, y, w, h, reason);
-            if (frame is null || result is null)
-            {
-                if (reason is DetectReason.Startup or DetectReason.Explicit)
-                    ShowBanner("Couldn't read the screen under the window. Calibrate manually: stretch a caliper over 5 large boxes and press K.");
-                return;
-            }
-            LastFrame = frame;
-            if (unchanged) return; // nothing under the window changed since the last check
-            // Offset between the rounded capture origin and the layer's true origin (physical pixels).
-            ApplyDetection(result, dpi, reason, x - origin.X, y - origin.Y);
-        }
-        finally
-        {
-            _detecting = false;
-        }
-    }
-
-    /// <summary>Captures the screen under the overlay (without the overlay in it) and measures the grid, off the UI thread.</summary>
-    private async Task<(ScreenCapture.Frame? frame, GridResult? result, bool unchanged)> CaptureAndDetectAsync(
-        int x, int y, int w, int h, DetectReason reason)
-    {
-        bool skipIfUnchanged = reason == DetectReason.Poll;
-        if (_excludedFromCapture)
-            return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged));
-
-        if (_affinityWorks && SetCaptureExclusion(true))
-        {
-            // "Show calipers in screenshots" is on: exclude only for the moment of capture.
-            try
-            {
-                await Task.Delay(60); // let the compositor apply it
-                return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged));
-            }
-            finally { SetCaptureExclusion(false); }
-        }
-
-        // Older Windows without capture exclusion: hide our drawing briefly (never for the background check).
-        if (reason == DetectReason.Poll) return (null, null, false);
-        double opacity = _content.Opacity;
-        _content.Opacity = 0;
-        try
-        {
-            await Task.Delay(90);
-            return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged));
-        }
-        finally { _content.Opacity = opacity; }
-    }
-
-    private (ScreenCapture.Frame?, GridResult?, bool) CaptureAndDetect(int x, int y, int w, int h, bool skipIfUnchanged)
-    {
-        var frame = ScreenCapture.Capture(x, y, w, h, _captureBuffer);
-        if (frame is null) return (null, null, false);
-        _captureBuffer = frame.Bgra;
-
-        ulong hash = QuickHash(frame.Bgra);
-        if (skipIfUnchanged && hash == _lastHash && _lastResult is not null)
-        {
-            SkippedUnchanged++;
-            return (frame, _lastResult, true);
-        }
-        _lastHash = hash;
-
-        var sw = Stopwatch.StartNew();
-        var result = GridDetector.Detect(frame.Bgra, frame.Width, frame.Height, frame.Stride);
-        LastDetectMs = sw.Elapsed.TotalMilliseconds;
-        Detections++;
-        _lastResult = result;
-        return (frame, result, false);
-    }
-
-    /// <summary>Cheap fingerprint of a frame (every 13th byte), to skip re-measuring an unchanged screen.</summary>
-    private static ulong QuickHash(byte[] data)
-    {
-        ulong h = 14695981039346656037UL;
-        for (int i = 0; i < data.Length; i += 13) h = (h ^ data[i]) * 1099511628211UL;
-        return h ^ (ulong)data.Length;
-    }
-
-    private void ApplyDetection(GridResult r, DpiScale dpi, DetectReason reason, double offX, double offY)
-    {
-        bool explicitAsk = reason is DetectReason.Startup or DetectReason.Explicit;
-
-        if (!r.IsConfident())
-        {
-            _layer.ClearGrid();
-            if (explicitAsk)
-            {
-                if (_cal.TimeSource == CalibrationSource.Auto) _cal = Calibration.None; // stale for this tracing
-                if (!_layer.Calipers.Any(c => c.Kind == CaliperKind.Time)) AddTimeCaliper();
-                ShowBanner($"Couldn't lock on to the grid ({r.Message.TrimEnd('.')}). " +
-                           "Stretch the caliper across 5 large boxes and press K to calibrate manually.", 12);
-            }
-            UpdateReadouts();
-            return;
-        }
-
-        double lx = r.LargeBoxX / dpi.DpiScaleX, ly = r.LargeBoxY / dpi.DpiScaleY;
-        _layer.SetGrid(lx, ly, (r.PhaseX + offX) / dpi.DpiScaleX, (r.PhaseY + offY) / dpi.DpiScaleY);
-
-        // A manual calibration stands until the user presses R.
-        if (_cal.TimeSource == CalibrationSource.Manual && reason != DetectReason.Explicit)
-        {
-            UpdateReadouts();
-            return;
-        }
-
-        var fresh = Calibration.FromGrid(lx, ly, _settings.Paper);
-        bool hadAuto = _cal.HasTime && _cal.TimeSource == CalibrationSource.Auto;
-        bool changed = !hadAuto || Math.Abs(fresh.MsPerUnit - _cal.MsPerUnit) / _cal.MsPerUnit > 0.01;
-        _gridLx = lx; _gridLy = ly;
-
-        if (explicitAsk || changed)
-        {
-            _cal = fresh;
-            if (!explicitAsk && hadAuto)
-                ShowBanner($"Zoom changed: recalibrated to {fresh.UnitsPer1000Ms:0.#} pts = 1000 msec.");
-            else if (explicitAsk)
-                ShowBanner($"Calibrated automatically: {fresh.UnitsPer1000Ms:0.#} pts = 1000 msec. " +
-                           "The blue ticks on the edges should sit on the heavy grid lines.", 5);
-        }
-
-        if (reason == DetectReason.Startup && _layer.Calipers.Count == 0) AddTimeCaliper();
-        UpdateReadouts();
-    }
-
-    // ================================================================ caliper commands
-
-    private double LargeBoxPoints => _cal.HasTime ? _settings.Paper.MsPerLargeBox / _cal.MsPerUnit : 30;
-    private double LargeBoxPointsY => _cal.HasAmplitude ? _settings.Paper.MvPerLargeBox / _cal.MvPerUnit : LargeBoxPoints;
-
-    internal void AddTimeCaliper()
-    {
-        double span = 4 * LargeBoxPoints; // 800 msec at 25 mm/s
-        double cx = _layer.ActualWidth / 2, cy = _layer.ActualHeight / 2 + 18 * (_layer.Calipers.Count % 4);
-        _layer.Add(new Caliper { Kind = CaliperKind.Time, Bar1 = cx - span / 2, Bar2 = cx + span / 2, Cross = cy });
-        _layer.Focus();
-    }
-
-    private void AddAmplitudeCaliper()
-    {
-        double span = 2 * LargeBoxPointsY; // 1 mV at 10 mm/mV
-        double cx = _layer.ActualWidth * 0.3 + 18 * (_layer.Calipers.Count % 4), cy = _layer.ActualHeight / 2;
-        _layer.Add(new Caliper { Kind = CaliperKind.Amplitude, Bar1 = cy - span / 2, Bar2 = cy + span / 2, Cross = cx });
-        _layer.Focus();
-    }
-
-    private Caliper? RR => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.RR);
-    private Caliper? QT => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.QT);
-
-    /// <summary>
-    /// Q: clear the screen and drop an RR and a QT caliper with the live panel (other calipers are removed
-    /// so the screen isn't busy). Q again removes them.
-    /// </summary>
-    internal void ToggleQtc()
-    {
-        bool leaving = RR is not null || QT is not null;
-        foreach (var c in _layer.Calipers.Where(c => !leaving || c.Role != CaliperRole.Plain).ToList()) _layer.Remove(c);
-        if (leaving)
-        {
-            UpdateReadouts();
-            return;
-        }
-        double box = LargeBoxPoints, w = _layer.ActualWidth, h = _layer.ActualHeight;
-        double x0 = Math.Max(20, w * 0.3);
-        _layer.Add(new Caliper { Role = CaliperRole.QT, Bar1 = x0, Bar2 = x0 + 2 * box, Cross = h * 0.62 });
-        _layer.Add(new Caliper { Role = CaliperRole.RR, Bar1 = x0, Bar2 = x0 + 4 * box, Cross = h * 0.38 });
-        _layer.Focus();
-        if (!_cal.HasTime) ShowBanner("Not calibrated yet: press R to detect the grid, or K to calibrate manually.");
-    }
-
-    private void ToggleMarch()
-    {
-        var c = _layer.Selected is { Kind: CaliperKind.Time } s ? s : RR ?? _layer.Calipers.FirstOrDefault(k => k.Kind == CaliperKind.Time);
-        if (c is null) { ShowBanner("Add a time caliper first (T)."); return; }
-        c.MarchOut = !c.MarchOut;
-        _layer.RaiseChanged();
-    }
-
-    /// <summary>Right-click on a caliper: march out / delete.</summary>
-    private void ShowCaliperMenu(Caliper c)
-    {
-        var menu = BuildCaliperMenu(c);
-        menu.PlacementTarget = _layer;
-        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
-        OpenMenu = menu;
-        menu.IsOpen = true;
-    }
-
-    internal ContextMenu BuildCaliperMenu(Caliper c)
-    {
-        var menu = new ContextMenu();
-        if (c.Kind == CaliperKind.Time)
-        {
-            var march = new MenuItem { Header = "March out", IsCheckable = true, IsChecked = c.MarchOut, InputGestureText = "M" };
-            march.Click += (_, _) => { c.MarchOut = !c.MarchOut; _layer.RaiseChanged(); };
-            menu.Items.Add(march);
-        }
-        var delete = new MenuItem { Header = "Delete", InputGestureText = "Del" };
-        delete.Click += (_, _) => { _layer.Remove(c); UpdateReadouts(); };
-        menu.Items.Add(delete);
-        return menu;
-    }
-
-    private void SetBeats(int n)
-    {
-        var c = _layer.Selected is { Kind: CaliperKind.Time } s ? s : RR;
-        if (c is null) return;
-        c.Beats = n;
-        _layer.RaiseChanged();
-        if (n > 1) ShowBanner($"Caliper spans {n} beats: stretch it across {n} intervals; it shows the mean.", 4);
-    }
-
-    private void ManualCalibrate()
-    {
-        var c = _layer.Selected ?? _layer.Calipers.FirstOrDefault(k => k.Kind == CaliperKind.Time);
-        if (c is null)
-        {
-            AddTimeCaliper();
-            ShowBanner("Stretch this caliper across a known interval (e.g. 5 large boxes), then press K again.");
-            return;
-        }
-        var dlg = new CalibrationDialog(c.Kind, c.Span) { Owner = this };
-        if (dlg.ShowDialog() != true) return;
-
-        if (c.Kind == CaliperKind.Time)
-        {
-            c.Beats = 1;
-            _cal = _cal.WithManualTime(c.Span, dlg.Value, _settings.Paper);
-            _layer.ClearGrid();
-            ShowBanner($"Manual calibration: {_cal.UnitsPer1000Ms:0.#} pts = 1000 msec. Press R to go back to automatic.");
-        }
-        else
-        {
-            _cal = _cal.WithManualAmplitude(c.Span, dlg.Value);
-            ShowBanner("Amplitude calibrated manually.");
-        }
-        UpdateReadouts();
-    }
-
-    private void DeleteSelected()
-    {
-        if (_layer.Selected is { } c) _layer.Remove(c);
-    }
-
-    private void Copy()
-    {
-        string? text = null;
-        if (RR is not null && QT is not null && QtcReadout.From(RR, QT, _cal) is { } r)
-            text = r.ToClipboardText(_settings.Formula);
-        else if (_layer.Selected is { } c)
-            text = c.Label(_cal);
-        if (text is null) return;
-        for (int i = 0; i < 5; i++)
-        {
-            try { Clipboard.SetText(text); ShowBanner($"Copied: {text}", 3); return; }
-            catch (System.Runtime.InteropServices.COMException) { Thread.Sleep(40); } // clipboard busy
-        }
-    }
-
-    /// <summary>Diagnostic: puts exactly what the detector saw on the clipboard (memory only, nothing saved).</summary>
-    private void CopyDetectorView()
-    {
-        if (LastFrame is not { } f) { ShowBanner("Nothing captured yet. Press R first."); return; }
-        var bmp = BitmapSource.Create(f.Width, f.Height, 96, 96, PixelFormats.Bgr32, null, f.Bgra, f.Stride);
-        try
-        {
-            Clipboard.SetImage(bmp);
-            ShowBanner("Copied the detector's view to the clipboard. It may contain patient details; handle it accordingly.", 6);
-        }
-        catch (System.Runtime.InteropServices.COMException) { ShowBanner("Clipboard busy; try again."); }
-    }
-
-    // ================================================================ readouts
-
-    private void UpdateReadouts()
-    {
-        _layer.Calibration = _cal;
-
-        var rr = RR; var qt = QT;
-        if (rr is null && qt is null) _qtc.Visibility = Visibility.Collapsed;
-        else
-        {
-            _qtc.Visibility = Visibility.Visible;
-            string? why = rr is null ? "RR caliper deleted (Q twice to restore)"
-                        : qt is null ? "QT caliper deleted (Q twice to restore)"
-                        : !_cal.HasTime ? "Not calibrated" : null;
-            _qtc.Update(QtcReadout.From(rr, qt, _cal), _settings.Formula, why);
-        }
-
-        string paper = $"{_settings.SpeedMmPerSec:0} mm/s, {_settings.GainMmPerMv:0} mm/mV";
-        string state = _cal.TimeSource switch
-        {
-            CalibrationSource.Auto => _layer.GridLocked ? "  ✓ grid locked" : "  (grid not visible)",
-            CalibrationSource.Manual => "",
-            _ => "  · press R to detect or K to calibrate",
-        };
-        string text = $"{_cal.Describe()}{state}   ·   {paper}";
-        if (_status.Text != text) _status.Text = text;
-        var brush = _cal.HasTime ? StatusOk : StatusWarn;
-        if (_status.Foreground != brush) _status.Foreground = brush;
-    }
-
-    private void ShowBanner(string text, double seconds = 7)
-    {
-        _bannerText.Text = text;
-        _banner.Visibility = Visibility.Visible;
-        _bannerTimer.Stop();
-        _bannerTimer.Interval = TimeSpan.FromSeconds(seconds);
-        _bannerTimer.Start();
-    }
-
-    // ================================================================ keyboard
-
-    private void OnPreviewKeyDown(object sender, KeyEventArgs e)
-    {
-        var mods = Keyboard.Modifiers;
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        bool ctrl = mods.HasFlag(ModifierKeys.Control), shift = mods.HasFlag(ModifierKeys.Shift);
-        e.Handled = true;
-
-        if (ctrl && shift && key == Key.D) { CopyDetectorView(); return; }
-        if (ctrl && key == Key.C) { Copy(); return; }
-
-        double step = shift ? 10 : ctrl ? 0.25 : 1;
-        switch (key)
-        {
-            case Key.T: AddTimeCaliper(); break;
-            case Key.A: AddAmplitudeCaliper(); break;
-            case Key.Q: ToggleQtc(); break;
-            case Key.M: ToggleMarch(); break;
-            case Key.K: ManualCalibrate(); break;
-            case Key.R: _ = DetectAsync(DetectReason.Explicit); break;
-            case Key.C: Copy(); break;
-            case Key.Delete: case Key.Back: DeleteSelected(); break;
-            case Key.Escape: _layer.Select(null, CaliperPart.None); break;
-            case Key.Tab: _layer.SelectNext(); break;
-            case Key.Left: _layer.Nudge(-step, 0); break;
-            case Key.Right: _layer.Nudge(step, 0); break;
-            case Key.Up: _layer.Nudge(0, -step); break;
-            case Key.Down: _layer.Nudge(0, step); break;
-            case Key.F1: case Key.H: ShowHelp(); break;
-            case >= Key.D1 and <= Key.D9: SetBeats(key - Key.D0); break;
-            case >= Key.NumPad1 and <= Key.NumPad9: SetBeats(key - Key.NumPad0); break;
-            default: e.Handled = false; break;
-        }
-    }
-
-    private void ShowHelp()
-    {
-        string hotkey = _hotkeyRegistered ? "Ctrl+Alt+E   show / hide the overlay from any app" : "(Ctrl+Alt+E is in use by another app)";
-        MessageBox.Show(this,
-            "T            add a time caliper\n" +
-            "A            add an amplitude caliper\n" +
-            "Q            QTc: clears the screen, drops RR + QT calipers with live readout (Q again removes)\n" +
-            "1–9          beats spanned by the RR (or selected) caliper; shows the mean\n" +
-            "M            march out the selected caliper\n" +
-            "C, Ctrl+C    copy the QTc line (or the selected measurement)\n" +
-            "R            re-detect the grid (returns to automatic calibration)\n" +
-            "K            calibrate manually with the selected caliper\n" +
-            "Arrows       nudge (Shift ×10, Ctrl ×¼); a clicked bar moves alone\n" +
-            "Tab          next caliper        Delete  remove caliper        Esc  deselect\n" +
-            "Right-click  a caliper to march it out or delete it\n" +
-            "Ctrl+Shift+D copy what the detector saw (diagnostic)\n" +
-            hotkey + "\n\n" +
-            "Drag bars to resize, the crossbar or label to move. Drag the window by its toolbar; resize from any edge.\n" +
-            "Nothing is sent anywhere; screen captures stay in memory. Errors are logged (technical details only) to\n" +
-            CrashLog.PathName,
-            "ECG Calipers: shortcuts", MessageBoxButton.OK, MessageBoxImage.None);
-    }
-
-    // ================================================================ settings
-
-    private void ShowSettingsMenu(Button anchor)
-    {
-        var menu = new ContextMenu { PlacementTarget = anchor, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
-
-        var speed = new MenuItem { Header = "Paper speed" };
-        foreach (var s in new[] { 25.0, 50.0 })
-            speed.Items.Add(Check($"{s:0} mm/s", _settings.SpeedMmPerSec == s, () => { _settings.SpeedMmPerSec = s; PaperChanged(); }));
-        menu.Items.Add(speed);
-
-        var gain = new MenuItem { Header = "Gain" };
-        foreach (var g in new[] { 5.0, 10.0, 20.0 })
-            gain.Items.Add(Check($"{g:0} mm/mV", _settings.GainMmPerMv == g, () => { _settings.GainMmPerMv = g; PaperChanged(); }));
-        menu.Items.Add(gain);
-
-        var formula = new MenuItem { Header = "Headline QTc formula" };
-        foreach (var f in Enum.GetValues<QtcFormula>())
-            formula.Items.Add(Check(f.ToString(), _settings.Formula == f, () => { _settings.Formula = f; UpdateReadouts(); }));
-        menu.Items.Add(formula);
-
-        menu.Items.Add(new Separator());
-        menu.Items.Add(Check("Show grid tick marks", _settings.ShowTicks, () => { _settings.ShowTicks = !_settings.ShowTicks; _layer.ShowTicks = _settings.ShowTicks; }));
-        menu.Items.Add(Check("Recalibrate when zoom changes", _settings.WatchZoom, () => _settings.WatchZoom = !_settings.WatchZoom));
-        menu.Items.Add(Check("Hide calipers from screenshots (needed for zoom watching)", _settings.HideFromScreenshots, () =>
-        {
-            _settings.HideFromScreenshots = !_settings.HideFromScreenshots;
-            SetCaptureExclusion(_settings.HideFromScreenshots);
-        }));
-        menu.Items.Add(Check("Draw with the graphics card (restart to apply; not recommended)", _settings.GpuRendering, () =>
-        {
-            _settings.GpuRendering = !_settings.GpuRendering;
-            ShowBanner("Close and reopen ECG Calipers to switch drawing mode.");
-        }));
-        OpenMenu = menu;
-        menu.IsOpen = true;
-    }
-
-    private static MenuItem Check(string header, bool isChecked, Action onClick)
-    {
-        var item = new MenuItem { Header = header, IsCheckable = true, IsChecked = isChecked };
-        item.Click += (_, _) => onClick();
-        return item;
-    }
-
-    private void PaperChanged()
-    {
-        if (_cal.TimeSource == CalibrationSource.Auto && _gridLx > 0)
-            _cal = Calibration.FromGrid(_gridLx, _gridLy, _settings.Paper);
-        else if (_cal.TimeSource == CalibrationSource.Manual)
-            ShowBanner("Manual calibration is in msec, so paper speed doesn't change it. Press R to use the grid instead.");
-        UpdateReadouts();
-    }
-
-    private static SolidColorBrush Frozen(Color c)
-    {
-        var b = new SolidColorBrush(c);
-        b.Freeze();
-        return b;
     }
 }

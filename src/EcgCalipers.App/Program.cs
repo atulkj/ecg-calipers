@@ -7,7 +7,6 @@ public static class Program
 {
     /// <summary>
     ///   EcgCalipers.exe                         normal use
-    ///   EcgCalipers.exe --gpu                   draw with the graphics card (the setup that crashed in 0.1)
     ///   EcgCalipers.exe --selftest [sec] [dir]  open over a test ECG, stress it, write a report (used by the build)
     /// </summary>
     [STAThread]
@@ -28,16 +27,16 @@ public static class Program
         if (mutex is not null && !mutex.WaitOne(0)) return 0;
 
         var settings = selfTest ? new AppSettings { Left = 120, Top = 90, Width = 760, Height = 500 } : AppSettings.Load();
-        bool gpu = args.Contains("--gpu") || (!selfTest && settings.GpuRendering);
-        CrashLog.DisplayMode = gpu ? "GPU rendering" : "software rendering";
-        if (!gpu) System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        // Software rendering everywhere: GPU rendering of see-through windows is a documented cause of WPF
+        // "Insufficient memory" render failures, and this app draws very little.
+        System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
 
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
         app.DispatcherUnhandledException += (_, e) => OnUiException(app, e, selfTest);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => CrashLog.Write(e.ExceptionObject as Exception, "unhandled");
         TaskScheduler.UnobservedTaskException += (_, e) => { CrashLog.Write(e.Exception, "background task"); e.SetObserved(); };
 
-        var window = new OverlayWindow(settings, persistSettings: !selfTest, gpuRendering: gpu);
+        var window = new OverlayWindow(settings, persistSettings: !selfTest);
         if (selfTest)
         {
             var test = new SelfTest(app, window, seconds, outDir);
