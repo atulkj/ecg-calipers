@@ -38,6 +38,9 @@ public sealed class CaliperLayer : FrameworkElement
     /// <summary>Raised whenever a caliper is added, removed, moved or selected.</summary>
     public event EventHandler? Changed;
 
+    /// <summary>Raised when a caliper is right-clicked (the window shows its menu).</summary>
+    public event EventHandler<Caliper>? ContextRequested;
+
     private Caliper? _drag;
     private CaliperPart _dragPart;
     private Point _dragStart;
@@ -177,6 +180,15 @@ public sealed class CaliperLayer : FrameworkElement
     }
 
     protected override void OnLostMouseCapture(MouseEventArgs e) => _drag = null;
+
+    protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
+    {
+        var (c, part) = HitTestCaliper(e.GetPosition(this));
+        if (c is null) return;
+        Select(c, part);
+        ContextRequested?.Invoke(this, c);
+        e.Handled = true;
+    }
 
     private (Caliper? c, CaliperPart part) HitTestCaliper(Point p)
     {

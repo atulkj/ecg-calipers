@@ -30,6 +30,7 @@ public static class Program
         var settings = selfTest ? new AppSettings { Left = 120, Top = 90, Width = 760, Height = 500 } : AppSettings.Load();
         bool gpu = args.Contains("--gpu") || (!selfTest && settings.GpuRendering);
         CrashLog.DisplayMode = gpu ? "GPU rendering" : "software rendering";
+        if (!gpu) System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
 
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
         app.DispatcherUnhandledException += (_, e) => OnUiException(app, e, selfTest);

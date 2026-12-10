@@ -87,6 +87,8 @@ public sealed class OverlayWindow : Window
         MinWidth = 360;
         MinHeight = 220;
         FontFamily = new FontFamily("Segoe UI");
+        try { Icon = BitmapFrame.Create(new Uri("pack://application:,,,/app.ico")); }
+        catch { /* the .exe's embedded icon is used instead */ }
         WindowChrome.SetWindowChrome(this, new WindowChrome
         {
             CaptionHeight = 0,
@@ -101,6 +103,7 @@ public sealed class OverlayWindow : Window
         _layer.ShowTicks = _settings.ShowTicks;
 
         _layer.Changed += (_, _) => UpdateReadouts();
+        _layer.ContextRequested += (_, c) => ShowCaliperMenu(c);
         _qtc.CopyRequested += (_, _) => Copy();
         _bannerTimer.Tick += (_, _) => { _banner.Visibility = Visibility.Collapsed; _bannerTimer.Stop(); };
         _settleTimer.Tick += async (_, _) => { _settleTimer.Stop(); await DetectAsync(DetectReason.Settle); };
@@ -469,7 +472,7 @@ public sealed class OverlayWindow : Window
     private double LargeBoxPoints => _cal.HasTime ? _settings.Paper.MsPerLargeBox / _cal.MsPerUnit : 30;
     private double LargeBoxPointsY => _cal.HasAmplitude ? _settings.Paper.MvPerLargeBox / _cal.MvPerUnit : LargeBoxPoints;
 
-    private void AddTimeCaliper()
+    internal void AddTimeCaliper()
     {
         double span = 4 * LargeBoxPoints; // 800 msec at 25 mm/s
         double cx = _layer.ActualWidth / 2, cy = _layer.ActualHeight / 2 + 18 * (_layer.Calipers.Count % 4);
@@ -488,12 +491,16 @@ public sealed class OverlayWindow : Window
     private Caliper? RR => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.RR);
     private Caliper? QT => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.QT);
 
-    /// <summary>Q: drop an RR and a QT caliper together with the live panel; Q again removes them.</summary>
-    private void ToggleQtc()
+    /// <summary>
+    /// Q: clear the screen and drop an RR and a QT caliper with the live panel (other calipers are removed
+    /// so the screen isn't busy). Q again removes them.
+    /// </summary>
+    internal void ToggleQtc()
     {
-        if (RR is not null || QT is not null)
+        bool leaving = RR is not null || QT is not null;
+        foreach (var c in _layer.Calipers.Where(c => !leaving || c.Role != CaliperRole.Plain).ToList()) _layer.Remove(c);
+        if (leaving)
         {
-            foreach (var c in _layer.Calipers.Where(c => c.Role != CaliperRole.Plain).ToList()) _layer.Remove(c);
             UpdateReadouts();
             return;
         }
@@ -511,6 +518,30 @@ public sealed class OverlayWindow : Window
         if (c is null) { ShowBanner("Add a time caliper first (T)."); return; }
         c.MarchOut = !c.MarchOut;
         _layer.RaiseChanged();
+    }
+
+    /// <summary>Right-click on a caliper: march out / delete.</summary>
+    private void ShowCaliperMenu(Caliper c)
+    {
+        var menu = BuildCaliperMenu(c);
+        menu.PlacementTarget = _layer;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+        menu.IsOpen = true;
+    }
+
+    internal ContextMenu BuildCaliperMenu(Caliper c)
+    {
+        var menu = new ContextMenu();
+        if (c.Kind == CaliperKind.Time)
+        {
+            var march = new MenuItem { Header = "March out", IsCheckable = true, IsChecked = c.MarchOut, InputGestureText = "M" };
+            march.Click += (_, _) => { c.MarchOut = !c.MarchOut; _layer.RaiseChanged(); };
+            menu.Items.Add(march);
+        }
+        var delete = new MenuItem { Header = "Delete", InputGestureText = "Del" };
+        delete.Click += (_, _) => { _layer.Remove(c); UpdateReadouts(); };
+        menu.Items.Add(delete);
+        return menu;
     }
 
     private void SetBeats(int n)
@@ -593,7 +624,10 @@ public sealed class OverlayWindow : Window
         else
         {
             _qtc.Visibility = Visibility.Visible;
-            _qtc.Update(QtcReadout.From(rr, qt, _cal), _settings.Formula);
+            string? why = rr is null ? "RR caliper deleted (Q twice to restore)"
+                        : qt is null ? "QT caliper deleted (Q twice to restore)"
+                        : !_cal.HasTime ? "Not calibrated" : null;
+            _qtc.Update(QtcReadout.From(rr, qt, _cal), _settings.Formula, why);
         }
 
         string paper = $"{_settings.SpeedMmPerSec:0} mm/s, {_settings.GainMmPerMv:0} mm/mV";
@@ -660,7 +694,7 @@ public sealed class OverlayWindow : Window
         MessageBox.Show(this,
             "T            add a time caliper\n" +
             "A            add an amplitude caliper\n" +
-            "Q            QTc: RR + QT calipers with live readout (Q again removes)\n" +
+            "Q            QTc: clears the screen, drops RR + QT calipers with live readout (Q again removes)\n" +
             "1–9          beats spanned by the RR (or selected) caliper; shows the mean\n" +
             "M            march out the selected caliper\n" +
             "C, Ctrl+C    copy the QTc line (or the selected measurement)\n" +
@@ -668,6 +702,7 @@ public sealed class OverlayWindow : Window
             "K            calibrate manually with the selected caliper\n" +
             "Arrows       nudge (Shift ×10, Ctrl ×¼); a clicked bar moves alone\n" +
             "Tab          next caliper        Delete  remove caliper        Esc  deselect\n" +
+            "Right-click  a caliper to march it out or delete it\n" +
             "Ctrl+Shift+D copy what the detector saw (diagnostic)\n" +
             hotkey + "\n\n" +
             "Drag bars to resize, the crossbar or label to move. Drag the window by its toolbar; resize from any edge.\n" +

@@ -151,7 +151,29 @@ internal sealed class SelfTest
         // 3. See-through: with exclusion lifted, a screenshot should show the calipers AND the tracing through the window.
         await CheckSeeThroughAsync();
 
-        // 4. Stress: drag calipers continuously, scroll the tracing, change zoom once, watch memory/handles/responsiveness.
+        // 4. Caliper commands: Q clears other calipers; the right-click menu marches out and deletes.
+        Check(_overlay.Icon is not null, "Window icon loaded");
+        _overlay.AddTimeCaliper();
+        _overlay.AddTimeCaliper();
+        _overlay.ToggleQtc();
+        var roles = _overlay.Layer.Calipers.Select(c => c.Role).OrderBy(r => r).ToList();
+        Check(roles.SequenceEqual(new[] { CaliperRole.RR, CaliperRole.QT }), $"Q clears other calipers (left: {string.Join(", ", roles)})");
+        var qt = _overlay.Layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.QT);
+        if (qt is not null)
+        {
+            var items = _overlay.BuildCaliperMenu(qt).Items.OfType<MenuItem>().ToList();
+            var march = items.FirstOrDefault(i => i.Header as string == "March out");
+            var delete = items.FirstOrDefault(i => i.Header as string == "Delete");
+            march?.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, march));
+            bool marched = qt.MarchOut;
+            delete?.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, delete));
+            Check(marched && !_overlay.Layer.Calipers.Contains(qt), $"Right-click menu: march out ({marched}) and delete ({!_overlay.Layer.Calipers.Contains(qt)})");
+        }
+        _overlay.ToggleQtc();
+        Check(_overlay.Layer.Calipers.Count == 0, $"Q again removes the QTc calipers ({_overlay.Layer.Calipers.Count} left)");
+        _overlay.AddTimeCaliper();
+
+        // 5. Stress: drag calipers continuously, scroll the tracing, change zoom once, watch memory/handles/responsiveness.
         var caliper = _overlay.Layer.Calipers.FirstOrDefault();
         double baseSpan = caliper?.Span ?? 0;
         var clock = Stopwatch.StartNew();
@@ -210,7 +232,7 @@ internal sealed class SelfTest
             }
         }
 
-        // 5. Results of the stress run.
+        // 6. Results of the stress run.
         Check(recalAfter >= 0 && recalAfter < 5,
             recalAfter >= 0 ? $"Recalibrated after zoom change in {recalAfter:0.0} s (now {_overlay.CurrentCalibration.UnitsPer1000Ms:0.0}, expected {ExpectedPts:0.0})"
                             : $"Did not recalibrate after zoom change (shows {_overlay.CurrentCalibration.UnitsPer1000Ms:0.0}, expected {ExpectedPts:0.0})");

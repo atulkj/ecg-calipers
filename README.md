@@ -1,5 +1,7 @@
 # ECG Calipers
 
+<img src="tools/icon/icon-256.png" width="96" align="right" alt="">
+
 A transparent, always-on-top caliper overlay for Windows. Open it over a MUSE tracing or a PDF and it
 measures the ECG grid underneath, calibrates itself and drops a caliper ready to use, with no dialogs.
 Press **Q** for an RR and a QT caliper with a live QTc panel (Bazett headline, the other three alongside).
@@ -8,6 +10,8 @@ Press **Q** for an RR and a QT caliper with a live QTc panel (Bazett headline, t
 
 1. Download **[EcgCalipers.exe](https://github.com/atulkj/ecg-calipers/releases/latest/download/EcgCalipers.exe)**: the latest build, made automatically on every change.
 2. Double-click it. No installer, no admin rights, nothing else to install. To remove it, delete the file.
+   To pin it: first move it somewhere permanent (e.g. a `Documents\ECG Calipers` folder), run it, then right-click
+   its taskbar icon → **Pin to taskbar**. For updates, replace the file in that same folder and the pin keeps working.
 3. If Windows says *Windows protected your PC*, click **More info → Run anyway** (the app isn't code-signed yet).
 4. Open an ECG in MUSE or a PDF, drag the overlay over it, and check that the blue edge ticks sit on the heavy grid lines.
    Press **Q** for QTc, **F1** for all shortcuts, **Ctrl+Alt+E** to show or hide it.
@@ -38,7 +42,7 @@ Prefer Visual Studio? Open `EcgCalipers.sln`, set **EcgCalipers.App** as the sta
 | Key | Does |
 |---|---|
 | **T** / **A** | add a time / amplitude caliper |
-| **Q** | RR + QT calipers with live QTc panel; **Q** again removes them |
+| **Q** | clears the screen and drops RR + QT calipers with a live QTc panel; **Q** again removes them |
 | **1–9** | beats spanned by the RR caliper (mean RR for irregular rhythms) |
 | **M** | march-out on the selected caliper |
 | **C** or **Ctrl+C** | copy, e.g. `QT 340, RR 850, HR 71, QTcB 369 msec` |
@@ -46,6 +50,7 @@ Prefer Visual Studio? Open `EcgCalipers.sln`, set **EcgCalipers.App** as the sta
 | **K** | manual calibration with the selected caliper (1000 msec / 200 msec / custom, as in EP Calipers) |
 | Arrows | nudge (Shift ×10, Ctrl ×¼). Click a bar first to move just that bar |
 | Tab / Delete / Esc | next caliper / remove / deselect |
+| Right-click a caliper | **March out** or **Delete** |
 | **Ctrl+Alt+E** | show or hide the overlay from any app |
 | F1 | shortcuts |
 
