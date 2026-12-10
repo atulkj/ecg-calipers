@@ -14,6 +14,9 @@
     <Version>0.1.0</Version>
     <Product>ECG Calipers</Product>
     <DebugType>embedded</DebugType>
+    <!-- WPF needs real culture data: menus and other themed controls fail to load in invariant mode
+         ("Cannot find non-neutral culture related to 'en-us'"). Directory.Build.props turns it on for the rest. -->
+    <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="app.ico" />
