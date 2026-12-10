@@ -7,6 +7,9 @@ namespace EcgCalipers.Core;
 public sealed record PulseCheck(int Count, double? SpeedMmPerSec, double? GainMmPerMv)
 {
     public static readonly PulseCheck None = new(0, null, null);
+
+    /// <summary>Where each pulse is in the image (pixels), so the beat finder can ignore them.</summary>
+    public IReadOnlyList<(int X1, int X2, int Top, int Bottom)> Regions { get; init; } = Array.Empty<(int, int, int, int)>();
 }
 
 /// <summary>
@@ -109,6 +112,7 @@ public sealed class PulseDetector
         // ---- pairs of strokes that form a flat-topped rectangle
         double tol = Math.Max(1.5, 0.07 * ly);
         var pulses = new List<(double wBoxes, double hBoxes)>();
+        var regions = new List<(int, int, int, int)>();
         for (int i = 0; i < strokes.Count; i++)
             for (int j = i + 1; j < strokes.Count; j++)
             {
@@ -124,12 +128,13 @@ public sealed class PulseDetector
                 double wClass = Nearest(wb, 1, 2), hClass = Nearest(hb, 1, 2, 4);
                 if (Math.Abs(wb - wClass) / wClass > 0.15 || Math.Abs(hb - hClass) / hClass > 0.15) continue;
                 pulses.Add((wClass, hClass));
+                regions.Add((a.X, b.X, Math.Min(a.Top, b.Top), Math.Max(a.Bottom, b.Bottom)));
             }
 
         if (pulses.Count == 0) return PulseCheck.None;
         double? speed = pulses.All(p => p.wBoxes == pulses[0].wBoxes) ? 25 * pulses[0].wBoxes : null;
         double? gain = pulses.All(p => p.hBoxes == pulses[0].hBoxes) ? 5 * pulses[0].hBoxes : null;
-        return new PulseCheck(pulses.Count, speed, gain);
+        return new PulseCheck(pulses.Count, speed, gain) { Regions = regions };
     }
 
     private readonly record struct Run(int X, int Top, int Bottom, double Mass);

@@ -35,7 +35,12 @@ public sealed partial class OverlayWindow
             int w = (int)Math.Round(_layer.ActualWidth * dpi.DpiScaleX);
             int h = (int)Math.Round(_layer.ActualHeight * dpi.DpiScaleY);
 
-            var outcome = await CaptureAndDetectAsync(x, y, w, h, reason);
+            // Beats are read only when calipers are about to be placed (it costs more than the grid check).
+            bool wantBeats = reason is DetectReason.Startup or DetectReason.Refresh;
+            var scale = new BeatScale(wantBeats, _settings.Paper.MsPerLargeBox,
+                _cal.TimeSource == CalibrationSource.Manual ? LargeBoxPoints * dpi.DpiScaleX : 0,
+                _cal.TimeSource == CalibrationSource.Manual ? LargeBoxPointsY * dpi.DpiScaleY : 0);
+            var outcome = await CaptureAndDetectAsync(x, y, w, h, reason, scale);
             if (outcome.Unchanged) { _unchangedStreak++; return; } // nothing under the window changed
             _unchangedStreak = 0;
             if (outcome.Frame is null || outcome.Result is null)
@@ -46,6 +51,17 @@ public sealed partial class OverlayWindow
             }
             LastFrame = outcome.Frame;
             _lastPulse = outcome.Pulse;
+            if (wantBeats)
+            {
+                double offX = x - origin.X, offY = y - origin.Y;
+                _trace = outcome.Trace is not { } t ? null : new TracePoints(
+                    (t.BaselineY + offY) / dpi.DpiScaleY,
+                    t.Beats.Select(b => new Beat(
+                        (b.R + offX) / dpi.DpiScaleX, (b.QrsOnset + offX) / dpi.DpiScaleX, (b.QrsEnd + offX) / dpi.DpiScaleX,
+                        b.POnset is { } po ? (po + offX) / dpi.DpiScaleX : null,
+                        b.TEnd is { } te ? (te + offX) / dpi.DpiScaleX : null)).ToList(),
+                    t.MedianRrPx / dpi.DpiScaleX);
+            }
             // Offset between the rounded capture origin and the layer's true origin (physical pixels).
             ApplyDetection(outcome.Result, dpi, reason, x - origin.X, y - origin.Y);
         }
@@ -60,14 +76,17 @@ public sealed partial class OverlayWindow
         }
     }
 
-    private readonly record struct Outcome(ScreenCapture.Frame? Frame, GridResult? Result, PulseCheck Pulse, bool Unchanged);
+    private readonly record struct Outcome(ScreenCapture.Frame? Frame, GridResult? Result, PulseCheck Pulse, bool Unchanged, TraceAnalysis? Trace = null);
+
+    /// <summary>Whether to read beats, and the scale to use when the calibration is manual (pixels per large box).</summary>
+    private readonly record struct BeatScale(bool Want, double MsPerLargeBox, double ManualBoxX, double ManualBoxY);
 
     /// <summary>Captures the screen under the overlay (without the overlay in it) and measures the grid, off the UI thread.</summary>
-    private async Task<Outcome> CaptureAndDetectAsync(int x, int y, int w, int h, DetectReason reason)
+    private async Task<Outcome> CaptureAndDetectAsync(int x, int y, int w, int h, DetectReason reason, BeatScale beats)
     {
         bool skipIfUnchanged = reason == DetectReason.Poll;
         if (_excludedFromCapture)
-            return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged));
+            return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged, beats));
 
         if (_affinityWorks && SetCaptureExclusion(true))
         {
@@ -75,7 +94,7 @@ public sealed partial class OverlayWindow
             try
             {
                 await Task.Delay(60); // let the compositor apply it
-                return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged));
+                return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged, beats));
             }
             finally { SetCaptureExclusion(false); }
         }
@@ -87,13 +106,13 @@ public sealed partial class OverlayWindow
         try
         {
             await Task.Delay(90);
-            return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged));
+            return await Task.Run(() => CaptureAndDetect(x, y, w, h, skipIfUnchanged, beats));
         }
         finally { _content.Opacity = opacity; }
     }
 
     /// <summary>Runs on a background thread; only one at a time (guarded by _detecting).</summary>
-    private Outcome CaptureAndDetect(int x, int y, int w, int h, bool skipIfUnchanged)
+    private Outcome CaptureAndDetect(int x, int y, int w, int h, bool skipIfUnchanged, BeatScale beats)
     {
         // The background zoom check first reads four thin strips of the screen. Only if those changed
         // does it capture the whole area and measure again.
@@ -117,7 +136,17 @@ public sealed partial class OverlayWindow
         LastDetectMs = sw.Elapsed.TotalMilliseconds;
         Detections++;
         _lastResult = result;
-        return new Outcome(frame, result, pulse, false);
+
+        TraceAnalysis? trace = null;
+        if (beats.Want)
+        {
+            // Scale from the grid when it was found; otherwise from a manual calibration.
+            double bx = result.IsConfident() ? result.LargeBoxX : beats.ManualBoxX;
+            double by = result.IsConfident() ? result.LargeBoxY : beats.ManualBoxY;
+            if (bx > 0 && by > 0)
+                trace = TraceAnalyzer.Analyze(frame.Bgra, frame.Width, frame.Height, frame.Stride, bx, by, beats.MsPerLargeBox, pulse);
+        }
+        return new Outcome(frame, result, pulse, false, trace);
     }
 
     private void ApplyDetection(GridResult r, DpiScale dpi, DetectReason reason, double offX, double offY)
@@ -171,7 +200,7 @@ public sealed partial class OverlayWindow
                            "The blue ticks on the edges should sit on the heavy grid lines.", 5);
         }
 
-        if (reason == DetectReason.Startup && _layer.Calipers.Count == 0) AddTimeCaliper();
+        if (reason == DetectReason.Startup && _layer.Calipers.Count == 0) AddFirstCaliper();
         UpdateReadouts();
     }
 

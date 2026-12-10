@@ -25,7 +25,10 @@ namespace EcgCalipers.App;
 /// </summary>
 public sealed partial class OverlayWindow : Window
 {
-    private enum DetectReason { Startup, Explicit, Settle, Poll }
+    private enum DetectReason { Startup, Explicit, Settle, Poll, Refresh }
+
+    /// <summary>Beats read off the trace, in this window's coordinates (points), for placing calipers.</summary>
+    private sealed record TracePoints(double BaselineY, IReadOnlyList<Beat> Beats, double MedianRr);
 
     private const int HotkeyId = 0xEC6;
     private const uint HotkeyVk = 0x45; // E  (Ctrl+Alt+E)
@@ -65,6 +68,7 @@ public sealed partial class OverlayWindow : Window
     private bool _stale;                      // auto calibration whose grid is no longer under the window
     private PulseCheck _lastPulse = PulseCheck.None;
     private string? _lastPulseWarning;
+    private TracePoints? _trace;              // from the most recent capture that asked for beats
 
     // Diagnostics (read by the self-test).
     internal CaliperLayer Layer => _layer;
@@ -208,7 +212,8 @@ public sealed partial class OverlayWindow : Window
         DockPanel.SetDock(left, Dock.Left);
         left.Children.Add(ToolButton("Time", "Add a time caliper (T)", AddTimeCaliper));
         left.Children.Add(ToolButton("Amp", "Add an amplitude caliper (A)", AddAmplitudeCaliper));
-        left.Children.Add(ToolButton("QTc", "QTc: RR and QT calipers with live readout (Q)", ToggleQtc));
+        left.Children.Add(ToolButton("QTc", "QTc: places RR and QT calipers on the trace, with live readout (Q)", () => _ = MeasureAsync(false)));
+        left.Children.Add(ToolButton("Intervals", "PR, QRS, QT and RR calipers placed on the trace (I)", () => _ = MeasureAsync(true)));
         left.Children.Add(ToolButton("March", "March out the selected caliper (M)", ToggleMarch));
         left.Children.Add(ToolButton("Calibrate", "Calibrate manually with the selected caliper (K)", ManualCalibrate));
         left.Children.Add(ToolButton("Re-detect", "Measure the grid again (R)", async () => await DetectAsync(DetectReason.Explicit)));

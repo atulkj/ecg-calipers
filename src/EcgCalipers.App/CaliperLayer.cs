@@ -326,6 +326,8 @@ public sealed class CaliperLayer : FrameworkElement
         {
             CaliperRole.RR => Color.FromRgb(0x00, 0x79, 0x6B), // teal
             CaliperRole.QT => Color.FromRgb(0xAD, 0x14, 0x57), // magenta
+            CaliperRole.PR => Color.FromRgb(0x6A, 0x1B, 0x9A), // purple
+            CaliperRole.QRS => Color.FromRgb(0x5D, 0x40, 0x37), // brown
             _ => Color.FromRgb(0x15, 0x65, 0xC0),              // blue
         };
 

@@ -111,6 +111,34 @@ foreach (var (name, box, spec) in cases)
     }
 }
 
+// Beat finder: starting positions for the calipers. The synthetic trace has RR 800, PR 160, QRS 40, QT 400 msec.
+{
+    var beatCases = new (string name, GridSpec spec, double box)[]
+    {
+        ("pink grid 29.4 px", GridSpec.Pink, 29.4), ("grey grid 23.6 px", GridSpec.Grey, 23.6),
+        ("MUSE dotted 23.7 px", GridSpec.MuseDotted, 23.7), ("MUSE dotted 37.8 px", GridSpec.MuseDotted, 37.8),
+        ("pink grid, small 18.9 px", GridSpec.Pink, 18.9),
+    };
+    foreach (var c in beatCases)
+    {
+        var img = TestPattern.Render(1400, 800, c.box, 6.2, 9.4, c.spec, rng, pulseWidthBoxes: 1, pulseX: 60);
+        var grid = GridDetector.Detect(img, 1400, 800, 1400 * 4);
+        var pulse = new PulseDetector().Detect(img, 1400, 800, 1400 * 4, grid);
+        var ta = TraceAnalyzer.Analyze(img, 1400, 800, 1400 * 4, grid.LargeBoxX, grid.LargeBoxY, 200, pulse);
+        double ms = 200 / c.box;
+        int i = ta?.PickBeat(700) ?? -1;
+        if (ta is null || i < 1) { Check($"Beat finder: {c.name}", false, "no beats"); continue; }
+        var b = ta.Beats[i];
+        double rrMs = (b.R - ta.Beats[i - 1].R) * ms, qrs = (b.QrsEnd - b.QrsOnset) * ms;
+        double qtMs = b.TEnd is { } t ? (t - b.QrsOnset) * ms : double.NaN, prMs = b.POnset is { } p ? (b.QrsOnset - p) * ms : double.NaN;
+        Check($"Beat finder: {c.name}", Math.Abs(rrMs - 800) < 16 && Math.Abs(qtMs - 400) < 40 && Math.Abs(prMs - 160) < 40 && qrs > 15 && qrs < 100,
+            $"RR {rrMs:0} (800), PR {prMs:0} (160), QRS {qrs:0} (40), QT {qtMs:0} (400), {ta.Beats.Count} beats");
+    }
+    // Nothing to find: must return null, not invent beats.
+    var blank = TestPattern.Render(900, 500, 29.4, 3, 3, GridSpec.Pink, rng, trace: false);
+    Check("Beat finder: grid with no trace gives nothing", TraceAnalyzer.Analyze(blank, 900, 500, 3600, 29.4, 29.4, 200) is null);
+}
+
 // The detector must always finish quickly, whatever is under the window. (A loop that never ended on
 // small grids once grew a list until the app ran out of memory.) Sweep many grid sizes, including
 // far too small to measure, plus noise, and require every call to return within a few seconds.
@@ -158,6 +186,12 @@ if (samples != null)
         Check($"Sample {Path.GetFileName(f)}", res.IsConfident() && Math.Abs(pts - expected) / expected < 0.01,
             $"{pts:0.00} pts/1000 msec (expected {expected}), conf {res.Confidence:0.00}");
         var pc = new PulseDetector().Detect(img.Bgra, img.Width, img.Height, img.Stride, res);
+        var ta = TraceAnalyzer.Analyze(img.Bgra, img.Width, img.Height, img.Stride, res.LargeBoxX, res.LargeBoxY, 200, pc);
+        int bi = ta?.PickBeat(img.Width / 2.0) ?? -1;
+        var rrs = ta is null ? Array.Empty<double>() : ta.Beats.Zip(ta.Beats.Skip(1), (p, q) => q.R - p.R).ToArray();
+        Check($"Sample {Path.GetFileName(f)} beats", ta is not null && bi >= 1 && ta.Beats.Count >= 9 && ta.BaselineY > 0.75 * img.Height
+            && rrs.All(v => Math.Abs(v - ta.MedianRrPx) < 0.15 * ta.MedianRrPx) && ta.Beats[bi].TEnd is not null,
+            ta is null ? "none" : $"{ta.Beats.Count} beats on the rhythm strip, RR {ta.MedianRrPx * 200 / res.LargeBoxX:0} msec, all intervals regular");
         Check($"Sample {Path.GetFileName(f)} pulse", pc.Count == 0 || (pc.SpeedMmPerSec is null or 25 && pc.GainMmPerMv is null or 10),
             $"{pc.Count} pulses, speed {pc.SpeedMmPerSec?.ToString() ?? "-"}, gain {pc.GainMmPerMv?.ToString() ?? "-"}");
     }

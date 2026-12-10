@@ -34,6 +34,10 @@ public static class Qtc
 /// <summary>Everything the live QTc panel shows, computed from an RR and a QT caliper.</summary>
 public sealed record QtcReadout(double RrMs, int Beats, double QtMs)
 {
+    /// <summary>Set when the full interval set is on screen.</summary>
+    public double? PrMs { get; init; }
+    public double? QrsMs { get; init; }
+
     public double HeartRate => Qtc.HeartRate(RrMs);
     public double Bazett => Qtc.Compute(QtcFormula.Bazett, QtMs, RrMs);
     public double Fridericia => Qtc.Compute(QtcFormula.Fridericia, QtMs, RrMs);
@@ -46,12 +50,26 @@ public sealed record QtcReadout(double RrMs, int Beats, double QtMs)
     public string ToClipboardText(QtcFormula preferred)
     {
         string rr = Beats > 1 ? $"RR {RrMs:0} (mean of {Beats})" : $"RR {RrMs:0}";
+        if (PrMs is not null || QrsMs is not null)
+        {
+            // Full interval set, in reading order.
+            var parts = new List<string> { $"HR {HeartRate:0}", rr };
+            if (PrMs is { } pr) parts.Add($"PR {pr:0}");
+            if (QrsMs is { } qrs) parts.Add($"QRS {qrs:0}");
+            parts.Add($"QT {QtMs:0}");
+            parts.Add($"{Qtc.Abbrev(preferred)} {Get(preferred):0} msec");
+            return string.Join(", ", parts);
+        }
         return $"QT {QtMs:0}, {rr}, HR {HeartRate:0}, {Qtc.Abbrev(preferred)} {Get(preferred):0} msec";
     }
 
-    public static QtcReadout? From(Caliper? rr, Caliper? qt, Calibration cal)
+    public static QtcReadout? From(Caliper? rr, Caliper? qt, Calibration cal, Caliper? pr = null, Caliper? qrs = null)
     {
         if (rr is null || qt is null || !cal.HasTime) return null;
-        return new QtcReadout(rr.IntervalMs(cal), rr.Beats, qt.IntervalMs(cal));
+        return new QtcReadout(rr.IntervalMs(cal), rr.Beats, qt.IntervalMs(cal))
+        {
+            PrMs = pr?.IntervalMs(cal),
+            QrsMs = qrs?.IntervalMs(cal),
+        };
     }
 }
