@@ -38,27 +38,140 @@ public sealed partial class OverlayWindow
 
     private Caliper? RR => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.RR);
     private Caliper? QT => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.QT);
+    private Caliper? PR => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.PR);
+    private Caliper? QRS => _layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.QRS);
 
     /// <summary>
-    /// Q: clear the screen and drop an RR and a QT caliper with the live panel (other calipers are removed
-    /// so the screen isn't busy). Q again removes them.
+    /// The first caliper of a session: placed on an RR interval of the trace when beats can be read,
+    /// otherwise in the middle of the window. It is a plain caliper; nothing snaps while dragging.
     /// </summary>
-    internal void ToggleQtc()
+    private void AddFirstCaliper()
     {
-        bool leaving = RR is not null || QT is not null;
-        foreach (var c in _layer.Calipers.Where(c => !leaving || c.Role != CaliperRole.Plain).ToList()) _layer.Remove(c);
-        if (leaving)
+        if (_trace is { } t && t.Beats.Count >= 2 && PickBeat(t) is int i and >= 1)
         {
-            UpdateReadouts();
-            return;
+            _layer.Add(new Caliper
+            {
+                Kind = CaliperKind.Time, Bar1 = t.Beats[i - 1].R, Bar2 = t.Beats[i].R,
+                Cross = ClampY(t.BaselineY + Math.Max(1.3 * LargeBoxPointsY, 30)),
+            });
+            _layer.Focus();
         }
-        double box = LargeBoxPoints, w = _layer.ActualWidth, h = _layer.ActualHeight;
-        double x0 = Math.Max(20, w * 0.3);
-        _layer.Add(new Caliper { Role = CaliperRole.QT, Bar1 = x0, Bar2 = x0 + 2 * box, Cross = h * 0.62 });
-        _layer.Add(new Caliper { Role = CaliperRole.RR, Bar1 = x0, Bar2 = x0 + 4 * box, Cross = h * 0.38 });
-        _layer.Focus();
-        if (!_cal.HasTime) ShowBanner("Not calibrated yet: press R to detect the grid, or K to calibrate manually.");
+        else AddTimeCaliper();
     }
+
+    private int? PickBeat(TracePoints t)
+    {
+        int i = new TraceAnalysis(t.BaselineY, 0, 0, t.Beats, t.MedianRr).PickBeat(_layer.ActualWidth / 2);
+        return i >= 1 ? i : null;
+    }
+
+    private double ClampY(double y) => Math.Clamp(y, 14, Math.Max(14, _layer.ActualHeight - 14));
+
+    /// <summary>Takes a fresh look at the trace under the window and returns the beats on it (or null).</summary>
+    private async Task<TracePoints?> FreshTraceAsync()
+    {
+        for (int i = 0; i < 80 && _detecting; i++) await Task.Delay(25);
+        _trace = null;
+        await DetectAsync(DetectReason.Refresh);
+        return _trace;
+    }
+
+    private bool _measuring;
+
+    /// <summary>
+    /// Q (full = false): clear the screen and place an RR and a QT caliper on the trace.
+    /// I (full = true): also PR and QRS. Pressing the same key again removes them.
+    /// Placed calipers are starting positions for the reader to check and nudge; nothing snaps afterwards.
+    /// </summary>
+    internal async Task MeasureAsync(bool full)
+    {
+        if (_measuring) return;
+        _measuring = true;
+        try
+        {
+            bool active = _layer.Calipers.Any(c => c.Role != CaliperRole.Plain);
+            bool activeFull = PR is not null || QRS is not null;
+            foreach (var c in _layer.Calipers.ToList()) _layer.Remove(c);
+            if (active && activeFull == full) { UpdateReadouts(); return; } // same key again: just clear
+
+            double box = LargeBoxPoints, boxY = LargeBoxPointsY, w = _layer.ActualWidth, h = _layer.ActualHeight;
+            double msToPts = _cal.HasTime ? 1 / _cal.MsPerUnit : box / 200;
+            var trace = _cal.HasTime && !_stale ? await FreshTraceAsync() : null;
+            var notes = new List<string>();
+
+            double rr1, rr2, onset, qrsEnd, tEnd, pOnset, baseY;
+            if (trace is not null && !_stale && PickBeat(trace) is int i)
+            {
+                var b = trace.Beats[i];
+                rr1 = trace.Beats[i - 1].R; rr2 = b.R; onset = b.QrsOnset; qrsEnd = b.QrsEnd; baseY = trace.BaselineY;
+                if (b.TEnd is { } te) tEnd = te; else { tEnd = onset + 400 * msToPts; notes.Add("T-wave end not found: QT is at a default"); }
+                if (b.POnset is { } po) pOnset = po; else { pOnset = onset - 160 * msToPts; if (full) notes.Add("P wave not found: PR is at a default"); }
+            }
+            else
+            {
+                // No beats found (or not calibrated): sensible defaults in the middle of the window.
+                double x0 = Math.Max(20 + 160 * msToPts, w * 0.3);
+                rr1 = x0 - 800 * msToPts + 20 * msToPts; rr2 = x0 + 20 * msToPts;
+                if (rr1 < 10) { rr1 = x0; rr2 = x0 + 800 * msToPts; }
+                onset = x0; qrsEnd = x0 + 90 * msToPts; tEnd = x0 + 400 * msToPts; pOnset = x0 - 160 * msToPts; baseY = h * 0.5;
+                notes.Add(!_cal.HasTime ? "Not calibrated yet: press R to detect the grid, or K to calibrate manually"
+                        : _stale ? "Grid lost: calipers are at default positions"
+                        : "Couldn't find beats under the window: calipers are at default positions");
+            }
+
+            // Crossbars at different heights so the labels don't sit on top of each other.
+            double level = Math.Max(0.9 * boxY, 24);
+            if (full)
+            {
+                _layer.Add(new Caliper { Role = CaliperRole.PR, Bar1 = pOnset, Bar2 = onset, Cross = ClampY(baseY + 2.4 * level) });
+                _layer.Add(new Caliper { Role = CaliperRole.QRS, Bar1 = onset, Bar2 = qrsEnd, Cross = ClampY(baseY + 1.4 * level) });
+            }
+            _layer.Add(new Caliper { Role = CaliperRole.QT, Bar1 = onset, Bar2 = tEnd, Cross = ClampY(baseY + (full ? 3.4 : 1.6) * level) });
+            _layer.Add(new Caliper { Role = CaliperRole.RR, Bar1 = rr1, Bar2 = rr2, Cross = ClampY(baseY - Math.Max(2.4 * boxY, 54)) });
+            _layer.Focus();
+            UpdateReadouts();
+            ShowBanner(notes.Count > 0 ? string.Join(". ", notes) + "."
+                : "Calipers placed on the trace. These are starting positions: check each one and nudge it.", notes.Count > 0 ? 9 : 5);
+        }
+        finally { _measuring = false; }
+    }
+
+    /// <summary>P: copies a picture of the tracing with the calipers on it (the overlay is normally hidden from screenshots).</summary>
+    private async Task CopyPictureAsync()
+    {
+        for (int i = 0; i < 80 && _detecting; i++) await Task.Delay(25);
+        if (_detecting) return;
+        _detecting = true; // keep the zoom check from capturing while the overlay is visible to capture
+        bool wasExcluded = _excludedFromCapture;
+        try
+        {
+            _banner.Visibility = Visibility.Collapsed;
+            if (wasExcluded) SetCaptureExclusion(false);
+            await Task.Delay(250); // let the compositor show the overlay to capture
+            var dpi = VisualTreeHelper.GetDpi(this);
+            var origin = _layer.PointToScreen(new Point(0, 0));
+            int w = (int)Math.Round(_layer.ActualWidth * dpi.DpiScaleX), h = (int)Math.Round(_layer.ActualHeight * dpi.DpiScaleY);
+            var shot = await Task.Run(() => ScreenCapture.Capture((int)Math.Round(origin.X), (int)Math.Round(origin.Y), w, h));
+            if (shot is null) { ShowBanner("Couldn't capture the picture."); return; }
+            var bmp = BitmapSource.Create(shot.Width, shot.Height, 96, 96, PixelFormats.Bgr32, null, shot.Bgra, shot.Stride);
+            bmp.Freeze();
+            LastPicture = shot;
+            try
+            {
+                Clipboard.SetImage(bmp);
+                ShowBanner("Picture with calipers copied: paste it anywhere. It may contain patient details.", 6);
+            }
+            catch (System.Runtime.InteropServices.COMException) { ShowBanner("Clipboard busy; try again."); }
+        }
+        finally
+        {
+            if (wasExcluded) SetCaptureExclusion(true);
+            _detecting = false;
+        }
+    }
+
+    internal ScreenCapture.Frame? LastPicture { get; private set; }
+    internal Task CopyPictureForTestAsync() => CopyPictureAsync();
 
     private void ToggleMarch()
     {
@@ -143,7 +256,7 @@ public sealed partial class OverlayWindow
             return;
         }
         string? text = null;
-        if (RR is not null && QT is not null && QtcReadout.From(RR, QT, _cal) is { } r)
+        if (RR is not null && QT is not null && QtcReadout.From(RR, QT, _cal, PR, QRS) is { } r)
             text = r.ToClipboardText(_settings.Formula);
         else if (_layer.Selected is { } c)
             text = c.Label(_cal);
@@ -178,15 +291,15 @@ public sealed partial class OverlayWindow
         _layer.Unverified = _stale;
 
         var rr = RR; var qt = QT;
-        if (rr is null && qt is null) _qtc.Visibility = Visibility.Collapsed;
+        if (rr is null && qt is null && PR is null && QRS is null) _qtc.Visibility = Visibility.Collapsed;
         else
         {
             _qtc.Visibility = Visibility.Visible;
             string? why = _stale ? "Grid lost: press R, or K"
-                        : rr is null ? "RR caliper deleted (Q twice to restore)"
-                        : qt is null ? "QT caliper deleted (Q twice to restore)"
+                        : rr is null ? "RR caliper deleted (press Q or I to replace)"
+                        : qt is null ? "QT caliper deleted (press Q or I to replace)"
                         : !_cal.HasTime ? "Not calibrated" : null;
-            _qtc.Update(why is null ? QtcReadout.From(rr, qt, _cal) : null, _settings.Formula, why);
+            _qtc.Update(why is null ? QtcReadout.From(rr, qt, _cal, PR, QRS) : null, _settings.Formula, why);
         }
 
         // Cross-check against the standardisation pulse; say so once per new warning.
@@ -243,7 +356,9 @@ public sealed partial class OverlayWindow
         {
             case Key.T: AddTimeCaliper(); break;
             case Key.A: AddAmplitudeCaliper(); break;
-            case Key.Q: ToggleQtc(); break;
+            case Key.Q: _ = MeasureAsync(false); break;
+            case Key.I: _ = MeasureAsync(true); break;
+            case Key.P: _ = CopyPictureAsync(); break;
             case Key.M: ToggleMarch(); break;
             case Key.K: ManualCalibrate(); break;
             case Key.R: _ = DetectAsync(DetectReason.Explicit); break;
@@ -268,10 +383,13 @@ public sealed partial class OverlayWindow
         MessageBox.Show(this,
             "T            add a time caliper\n" +
             "A            add an amplitude caliper\n" +
-            "Q            QTc: clears the screen, drops RR + QT calipers with live readout (Q again removes)\n" +
+            "Q            QTc: clears the screen, places RR + QT calipers on the trace (Q again removes)\n" +
+            "I            Intervals: places PR, QRS, QT and RR calipers on the trace (I again removes)\n" +
+            "             Placed calipers are starting positions: check each one and nudge it\n" +
+            "P            copy a picture of the tracing with the calipers on it\n" +
             "1–9          beats spanned by the RR (or selected) caliper; shows the mean\n" +
             "M            march out the selected caliper\n" +
-            "C, Ctrl+C    copy the QTc line (or the selected measurement)\n" +
+            "C, Ctrl+C    copy the measurements (or the selected one)\n" +
             "R            re-detect the grid (returns to automatic calibration)\n" +
             "K            calibrate manually with the selected caliper\n" +
             "Arrows       nudge (Shift ×10, Ctrl ×¼); a clicked bar moves alone\n" +

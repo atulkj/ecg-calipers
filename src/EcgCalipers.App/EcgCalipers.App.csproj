@@ -11,7 +11,7 @@
     <!-- Embedded in the .exe: Explorer, the taskbar pin and Alt+Tab all use it. Drawn by tools/icon/make_icon.py. -->
     <ApplicationIcon>app.ico</ApplicationIcon>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Product>ECG Calipers</Product>
     <DebugType>embedded</DebugType>
     <!-- WPF needs real culture data: menus and other themed controls fail to load in invariant mode

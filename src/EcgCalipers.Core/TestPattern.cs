@@ -82,7 +82,7 @@ public static class TestPattern
         return (heavy, fine);
     }
 
-    /// <summary>Three rows: optional standardisation pulse, then baseline with a QRS spike and T wave every 800 ms.</summary>
+    /// <summary>Three rows: optional standardisation pulse, then P, QRS and T every 800 msec.</summary>
     private static void DrawTrace(byte[] img, int w, int h, double box, double pulseW, double pulseH, int pulseX)
     {
         void Dot(int x, int y)
@@ -109,8 +109,10 @@ public static class TestPattern
             for (int x = start; x < w; x++)
             {
                 double tms = ((x - start) / pxPerMs + 300) % 800; // begin mid-baseline, not on a QRS
+                // QRS 0-40 msec, T wave ending at 400 (QT 400), P wave starting at 640 (PR 160), RR 800.
                 double v = tms < 40 ? Math.Sin(tms / 40 * Math.PI) * 2.2 * box
-                         : tms > 250 && tms < 400 ? Math.Sin((tms - 250) / 150 * Math.PI) * 0.4 * box : 0;
+                         : tms > 250 && tms < 400 ? Math.Sin((tms - 250) / 150 * Math.PI) * 0.4 * box
+                         : tms > 640 && tms < 720 ? Math.Sin((tms - 640) / 80 * Math.PI) * 0.22 * box : 0;
                 int yy = (int)(baseY - v);
                 for (int y = Math.Min(prevY, yy); y <= Math.Max(prevY, yy); y++) Dot(x, y);
                 prevY = yy;

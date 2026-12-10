@@ -18,7 +18,7 @@ Press **Q** for an RR and a QT caliper with a live QTc panel (Bazett headline, t
 
 Building it yourself (below) is only needed if you want to change the code.
 
-Version 0.1, for local testing. It covers stages 1–6 of the build plan; stage 7 (auto-placing calipers on R waves) is not built yet.
+Version 0.2, for local testing.
 
 ---
 
@@ -42,10 +42,12 @@ Prefer Visual Studio? Open `EcgCalipers.sln`, set **EcgCalipers.App** as the sta
 | Key | Does |
 |---|---|
 | **T** / **A** | add a time / amplitude caliper |
-| **Q** | clears the screen and drops RR + QT calipers with a live QTc panel; **Q** again removes them |
+| **Q** | clears the screen and places RR + QT calipers on the trace, with a live QTc panel; **Q** again removes them |
+| **I** | full interval set: PR, QRS, QT and RR calipers placed on the trace; **I** again removes them |
+| **P** | copy a picture of the tracing with the calipers on it |
 | **1–9** | beats spanned by the RR caliper (mean RR for irregular rhythms) |
 | **M** | march-out on the selected caliper |
-| **C** or **Ctrl+C** | copy, e.g. `QT 340, RR 850, HR 71, QTcB 369 msec` |
+| **C** or **Ctrl+C** | copy, e.g. `HR 71, RR 850, PR 160, QRS 92, QT 340, QTcB 369 msec` |
 | **R** | re-detect the grid (and return to automatic calibration) |
 | **K** | manual calibration with the selected caliper (1000 msec / 200 msec / custom, as in EP Calipers) |
 | Arrows | nudge (Shift ×10, Ctrl ×¼). Click a bar first to move just that bar |
@@ -54,6 +56,10 @@ Prefer Visual Studio? Open `EcgCalipers.sln`, set **EcgCalipers.App** as the sta
 | **Ctrl+Alt+E** | show or hide the overlay from any app |
 | F1 | shortcuts |
 
+- **Automatic placement.** The first caliper lands on an RR interval, and Q and I put their calipers on a beat near the
+  middle of the window (the rhythm strip when it's in view). These are starting positions, not measurements: at normal
+  zoom one pixel is about 10 msec, and P-wave and T-wave ends are judgement calls. Check each caliper and nudge it.
+  Nothing snaps while you drag. If a wave can't be found, that caliper goes to a default and the app says so.
 - Drag bars to resize; drag the crossbar or label to move. Drag the window by its toolbar; resize from any edge.
 - **Blue ticks** on the window edges mark the heavy grid lines it found. If they sit on the heavy lines, calibration is right.
 - The toolbar shows the calibration in EP Calipers' terms, e.g. `Auto: 147 pts = 1000 msec ✓ grid locked`.
@@ -122,9 +128,9 @@ The grid detector (`src/EcgCalipers.Core/GridDetector.cs`) is plain C# with no O
 One large box = 200 msec and 0.5 mV at standard settings, so `pts per 1000 msec = 5 × large box`.
 
 ```
-src/EcgCalipers.Core     grid detector, pulse check, calibration, caliper model, QTc maths (no Windows dependencies)
+src/EcgCalipers.Core     grid detector, pulse check, beat finder, calibration, caliper model, QTc maths (no Windows dependencies)
 src/EcgCalipers.App      the WPF overlay: OverlayWindow, CaliperLayer, QtcPanel, CalibrationDialog, ScreenCapture
-tests/EcgCalipers.Tests  45 tests on QTc formulas, calibration, synthetic grids (incl. MUSE-style dotted) and the pulse check, plus any images in samples/
+tests/EcgCalipers.Tests  51 tests on QTc formulas, calibration, synthetic grids (incl. MUSE-style dotted) and the pulse check, plus any images in samples/
 tools/EcgCalipers.Bench  runs the detector over a folder of screenshots
 samples/                 your own test tracings, kept local: git-ignored so they never reach GitHub
 ```
@@ -140,7 +146,9 @@ Ctrl+Shift+D copies the detector's view to the clipboard only when you ask; it m
 
 ## 7. Not done yet / known limits
 
-- **Stage 7** (R-peak detection to pre-place the RR caliper, suggested QT end) is not built. The caliper roles are in place for it.
+- Automatic placement has been checked on four real tracings and on synthetic ones, not across the range of rhythms and
+  morphologies you will meet. Expect it to struggle with low-amplitude leads, wide or bizarre QRS complexes, flat T waves
+  and AF; the calipers are always yours to move.
 - The speed and gain check needs a standardisation pulse inside the window, and assumes the usual pulse (200 msec wide,
   1 mV tall). With no pulse in view there is no check: set 50 mm/s or other gains in ⚙.
 - Every build runs a self-test on a real Windows machine (`EcgCalipers.exe --selftest`): it opens a synthetic MUSE-style

@@ -12,12 +12,13 @@ using EcgCalipers.Core;
 // A per-file override can go in the name as _s125 (for 125%).
 
 double scale = 1.0, tolerancePct = 1.0;
-bool verbose = false;
+bool verbose = false, traceOut = false;
 var inputs = new List<string>();
 for (int i = 0; i < args.Length; i++)
 {
     if (args[i] == "--scale") scale = double.Parse(args[++i], CultureInfo.InvariantCulture);
     else if (args[i] == "--verbose") verbose = true;
+    else if (args[i] == "--trace") traceOut = true;
     else if (args[i] == "--tolerance") tolerancePct = double.Parse(args[++i], CultureInfo.InvariantCulture);
     else inputs.Add(args[i]);
 }
@@ -73,6 +74,20 @@ foreach (var f in files)
     var pulse = new PulseDetector().Detect(img.Bgra, img.Width, img.Height, img.Stride, r);
     Console.WriteLine(pulse.Count == 0 ? "    pulse: none seen"
         : $"    pulse: {pulse.Count} seen, speed {(pulse.SpeedMmPerSec?.ToString("0") ?? "mixed")} mm/s, gain {(pulse.GainMmPerMv?.ToString("0") ?? "mixed")} mm/mV");
+    if (r.IsConfident() && traceOut)
+    {
+        TraceAnalyzer.Debug = verbose;
+        var ta = TraceAnalyzer.Analyze(img.Bgra, img.Width, img.Height, img.Stride, r.LargeBoxX, r.LargeBoxY, 200, pulse);
+        double msPerPx = 200 / r.LargeBoxX;
+        if (ta is null) Console.WriteLine("    trace: no beats found");
+        else
+        {
+            Console.WriteLine($"    trace: baseline y={ta.BaselineY:0} beats={ta.Beats.Count} RR={ta.MedianRrPx * msPerPx:0} ms");
+            foreach (var b in ta.Beats)
+                Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"    BEAT {ta.BaselineY:0} {b.R:0.0} {b.QrsOnset:0.0} {b.QrsEnd:0.0} {b.POnset?.ToString("0.0", CultureInfo.InvariantCulture) ?? "-"} {b.TEnd?.ToString("0.0", CultureInfo.InvariantCulture) ?? "-"}")
+                    + $"   QRS {(b.QrsEnd - b.QrsOnset) * msPerPx:0} PR {(b.POnset is { } p ? ((b.QrsOnset - p) * msPerPx).ToString("0") : "-")} QT {(b.TEnd is { } t ? ((t - b.QrsOnset) * msPerPx).ToString("0") : "-")}");
+        }
+    }
     if (verbose) Console.WriteLine("    " + GridDetectorDiagnostics.Explain(img.Bgra, img.Width, img.Height, img.Stride).Replace("\n", "\n    "));
     if (!r.IsConfident()) Console.WriteLine($"    {r.Message}  x: {r.X.Note}; y: {r.Y.Note}");
 }

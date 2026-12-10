@@ -156,9 +156,20 @@ internal sealed class SelfTest
 
         // 4. Caliper commands: Q clears other calipers; the right-click menu marches out and deletes.
         Check(_overlay.Icon is not null, "Window icon loaded");
+        // The first caliper should have landed on an RR interval of the test trace (800 msec).
+        var first = _overlay.Layer.Calipers.FirstOrDefault();
+        double firstMs = first?.IntervalMs(_overlay.CurrentCalibration) ?? double.NaN;
+        Check(first is { Role: CaliperRole.Plain } && Math.Abs(firstMs - 800) < 24, $"First caliper placed on an RR interval ({firstMs:0} msec, expected 800)");
+
         _overlay.AddTimeCaliper();
         _overlay.AddTimeCaliper();
-        _overlay.ToggleQtc();
+        await _overlay.MeasureAsync(false);
+        {
+            var c0 = _overlay.CurrentCalibration;
+            double rrMs = _overlay.Layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.RR)?.IntervalMs(c0) ?? double.NaN;
+            double qtMs = _overlay.Layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.QT)?.IntervalMs(c0) ?? double.NaN;
+            Check(Math.Abs(rrMs - 800) < 24 && Math.Abs(qtMs - 400) < 45, $"Q places RR and QT on the trace (RR {rrMs:0}, expected 800; QT {qtMs:0}, expected 400)");
+        }
         var roles = _overlay.Layer.Calipers.Select(c => c.Role).OrderBy(r => r).ToList();
         Check(roles.SequenceEqual(new[] { CaliperRole.RR, CaliperRole.QT }), $"Q clears other calipers (left: {string.Join(", ", roles)})");
         var qt = _overlay.Layer.Calipers.FirstOrDefault(c => c.Role == CaliperRole.QT);
@@ -172,8 +183,20 @@ internal sealed class SelfTest
             delete?.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, delete));
             Check(marched && !_overlay.Layer.Calipers.Contains(qt), $"Right-click menu: march out ({marched}) and delete ({!_overlay.Layer.Calipers.Contains(qt)})");
         }
-        _overlay.ToggleQtc();
+        await _overlay.MeasureAsync(false);
         Check(_overlay.Layer.Calipers.Count == 0, $"Q again removes the QTc calipers ({_overlay.Layer.Calipers.Count} left)");
+
+        // Full interval set (I): the test trace has PR 160, QRS 40, QT 400, RR 800 msec.
+        await _overlay.MeasureAsync(true);
+        {
+            var c0 = _overlay.CurrentCalibration;
+            double Ms(CaliperRole role) => _overlay.Layer.Calipers.FirstOrDefault(c => c.Role == role)?.IntervalMs(c0) ?? double.NaN;
+            double rrMs = Ms(CaliperRole.RR), prMs = Ms(CaliperRole.PR), qrsMs = Ms(CaliperRole.QRS), qtMs = Ms(CaliperRole.QT);
+            Check(_overlay.Layer.Calipers.Count == 4 && Math.Abs(rrMs - 800) < 24 && Math.Abs(prMs - 160) < 45 && qrsMs > 15 && qrsMs < 110 && Math.Abs(qtMs - 400) < 45,
+                $"I places the interval set (RR {rrMs:0}/800, PR {prMs:0}/160, QRS {qrsMs:0}/40, QT {qtMs:0}/400)");
+        }
+        await _overlay.MeasureAsync(true);
+        Check(_overlay.Layer.Calipers.Count == 0, "I again removes the interval calipers");
         _overlay.AddTimeCaliper();
 
         // 4a. Safety checks: speed/gain cross-check from the standardisation pulse, and loss of the grid.
@@ -181,6 +204,11 @@ internal sealed class SelfTest
 
         // 4b. The real toolbar Settings button and both menus, opened and clicked as a user would.
         await CheckMenusAsync();
+
+        // The picture key: calipers visible in the copied picture, then hidden from capture again.
+        await _overlay.CopyPictureForTestAsync();
+        int inPicture = _overlay.LastPicture is { } pic ? CountCaliperBlue(pic.Bgra) : -1;
+        Check(inPicture > 100 && _overlay.ExcludedFromCapture, $"Picture with calipers ({inPicture} caliper-coloured pixels), overlay hidden from capture again afterwards");
 
         // 4c. Move and resize the overlay hard, as a user does when fitting it over a tracing.
         await CheckMoveResizeAsync();

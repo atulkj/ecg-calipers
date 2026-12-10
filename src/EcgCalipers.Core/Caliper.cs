@@ -2,8 +2,8 @@ namespace EcgCalipers.Core;
 
 public enum CaliperKind { Time, Amplitude }
 
-/// <summary>Plain calipers are free-standing; RR and QT calipers feed the live QTc panel.</summary>
-public enum CaliperRole { Plain, RR, QT }
+/// <summary>Plain calipers are free-standing; RR, QT, PR and QRS calipers feed the live intervals panel.</summary>
+public enum CaliperRole { Plain, RR, QT, PR, QRS }
 
 /// <summary>
 /// A caliper in screen units. For a time caliper the bars are vertical lines at x = Bar1 and x = Bar2,
@@ -49,6 +49,8 @@ public sealed class Caliper
         {
             CaliperRole.RR => $"RR {ms:0} ms{beats} · {Qtc.HeartRate(ms):0} bpm",
             CaliperRole.QT => $"QT {ms:0} ms",
+            CaliperRole.PR => $"PR {ms:0} ms",
+            CaliperRole.QRS => $"QRS {ms:0} ms",
             _ => $"{ms:0} ms{beats} · {Qtc.HeartRate(ms):0} bpm",
         };
     }

@@ -12,7 +12,9 @@ namespace EcgCalipers.App;
 /// </summary>
 public sealed class QtcPanel : Border
 {
-    private readonly TextBlock _rr = Value(), _hr = Value(), _qt = Value();
+    private readonly TextBlock _rr = Value(), _hr = Value(), _qt = Value(), _pr = Value(), _qrs = Value();
+    private readonly TextBlock _title = new() { Text = "QTc", FontWeight = FontWeights.Bold, Foreground = Ink, Margin = new Thickness(0, 0, 0, 4) };
+    private DockPanel? _prRow, _qrsRow;
     private readonly TextBlock _headName = new() { FontSize = 12, Foreground = Muted };
     private readonly TextBlock _headValue = new() { FontSize = 30, FontWeight = FontWeights.SemiBold, Foreground = Ink };
     private readonly StackPanel _others = new() { Margin = new Thickness(0, 4, 0, 6) };
@@ -40,9 +42,14 @@ public sealed class QtcPanel : Border
         Cursor = Cursors.SizeAll;
 
         var stack = new StackPanel();
-        stack.Children.Add(new TextBlock { Text = "QTc", FontWeight = FontWeights.Bold, Foreground = Ink, Margin = new Thickness(0, 0, 0, 4) });
+        stack.Children.Add(_title);
         stack.Children.Add(Row("RR", _rr, CaliperLayer.ColourOf(new Caliper { Role = CaliperRole.RR })));
         stack.Children.Add(Row("Heart rate", _hr, null));
+        _prRow = Row("PR", _pr, CaliperLayer.ColourOf(new Caliper { Role = CaliperRole.PR }));
+        _qrsRow = Row("QRS", _qrs, CaliperLayer.ColourOf(new Caliper { Role = CaliperRole.QRS }));
+        _prRow.Visibility = _qrsRow.Visibility = Visibility.Collapsed;
+        stack.Children.Add(_prRow);
+        stack.Children.Add(_qrsRow);
         stack.Children.Add(Row("QT", _qt, CaliperLayer.ColourOf(new Caliper { Role = CaliperRole.QT })));
         stack.Children.Add(new Border { Height = 1, Background = Frozen(Color.FromRgb(0xCF, 0xD8, 0xDC)), Margin = new Thickness(0, 6, 0, 4) });
         stack.Children.Add(_headName);
@@ -70,6 +77,12 @@ public sealed class QtcPanel : Border
             _others.Visibility = Visibility.Collapsed;
             return;
         }
+        bool full = r.PrMs is not null || r.QrsMs is not null;
+        _title.Text = full ? "Intervals" : "QTc";
+        _prRow!.Visibility = r.PrMs is null ? Visibility.Collapsed : Visibility.Visible;
+        _qrsRow!.Visibility = r.QrsMs is null ? Visibility.Collapsed : Visibility.Visible;
+        if (r.PrMs is { } pr) _pr.Text = $"{pr:0} ms";
+        if (r.QrsMs is { } qrs) _qrs.Text = $"{qrs:0} ms";
         _rr.Text = r.Beats > 1 ? $"{r.RrMs:0} ms (×{r.Beats})" : $"{r.RrMs:0} ms";
         _hr.Text = $"{r.HeartRate:0} bpm";
         _qt.Text = $"{r.QtMs:0} ms";
