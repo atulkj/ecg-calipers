@@ -1,1 +1,121 @@
-# ecg-calipers
+# ECG Calipers
+
+A transparent, always-on-top caliper overlay for Windows. Open it over a MUSE tracing or a PDF and it
+measures the ECG grid underneath, calibrates itself and drops a caliper ready to use, with no dialogs.
+Press **Q** for an RR and a QT caliper with a live QTc panel (Bazett headline, the other three alongside).
+
+Version 0.1, for local testing. It covers stages 1–6 of the build plan; stage 7 (auto-placing calipers on R waves) is not built yet.
+
+---
+
+## 1. Build it (once, on any Windows 10/11 PC)
+
+1. Install the **.NET 10 SDK** from <https://dotnet.microsoft.com/download/dotnet/10.0>.
+   No admin rights? The per-user `dotnet-install.ps1` script works too.
+2. Unzip this folder and double-click **`build.cmd`**.
+   It runs the tests first, then builds the app. Any screenshots you put in `samples/` are tested too (see section 4).
+3. The result is a single file: **`publish\EcgCalipers.exe`** (large, because .NET is bundled inside it).
+   Copy it anywhere and double-click. No installer, no admin rights, no .NET needed on that machine.
+
+The build downloads Windows runtime packages from nuget.org, so a hospital network may block it.
+Building on a home PC and copying the `.exe` across is the simplest route. Because the `.exe` is unsigned,
+SmartScreen may warn on first launch (*More info → Run anyway*), and some hospital IT policies block unsigned apps entirely.
+
+Prefer Visual Studio? Open `EcgCalipers.sln`, set **EcgCalipers.App** as the startup project and press F5.
+
+## 2. Using it
+
+| Key | Does |
+|---|---|
+| **T** / **A** | add a time / amplitude caliper |
+| **Q** | RR + QT calipers with live QTc panel; **Q** again removes them |
+| **1–9** | beats spanned by the RR caliper (mean RR for irregular rhythms) |
+| **M** | march-out on the selected caliper |
+| **C** or **Ctrl+C** | copy, e.g. `QT 340, RR 850, HR 71, QTcB 369 msec` |
+| **R** | re-detect the grid (and return to automatic calibration) |
+| **K** | manual calibration with the selected caliper (1000 msec / 200 msec / custom, as in EP Calipers) |
+| Arrows | nudge (Shift ×10, Ctrl ×¼). Click a bar first to move just that bar |
+| Tab / Delete / Esc | next caliper / remove / deselect |
+| **Ctrl+Alt+E** | show or hide the overlay from any app |
+| F1 | shortcuts |
+
+- Drag bars to resize; drag the crossbar or label to move. Drag the window by its toolbar; resize from any edge.
+- **Blue ticks** on the window edges mark the heavy grid lines it found. If they sit on the heavy lines, calibration is right.
+- The toolbar shows the calibration in EP Calipers' terms, e.g. `Auto: 147 pts = 1000 msec ✓ grid locked`.
+- It re-measures when you move or resize the window, and every 1.5 s watches for a zoom change underneath.
+  A manual calibration is never overwritten until you press R.
+- When it isn't confident, it says so and leaves you a caliper for manual calibration (K). It never guesses.
+- ⚙ menu: paper speed (25/50 mm/s), gain (5/10/20 mm/mV), headline formula, tick marks, zoom watching.
+
+## 3. First-run checklist (please check these; they could only be verified on Windows)
+
+1. Open over a MUSE tracing: does a calibrated caliper appear within a second, with ticks on the heavy lines?
+2. Compare with EP Calipers on the same tracing: is the `pts = 1000 msec` figure within about 1% of yours?
+3. Zoom MUSE or the PDF in or out: does it say *Zoom changed: recalibrated* within a couple of seconds?
+4. Move the window onto a second monitor with different scaling, if you have one: does the figure update and stay correct?
+5. Press **Ctrl+Shift+D**, then paste into Paint: you should see the tracing **without** the calipers or toolbar.
+   (This is what the detector saw. If the overlay appears in it, tell me: the screen-capture exclusion didn't work on your Windows build.)
+6. Try it through Citrix or remote desktop if you ever read that way.
+
+## 4. Testing the detector on your own screenshots
+
+The `samples/` folder is git-ignored, so tracings stay on your machine. Name each image with its expected value
+(e.g. `sample1_pink_94.5.png`) and `build.cmd` checks them on every build.
+
+
+Put de-identified screenshots in a folder, each named with your EP Calipers calibration as the last number
+(points per 1000 msec), e.g. `muse_zoom2_147.png`. Then:
+
+```
+bench.cmd C:\path\to\folder --scale 1.25
+```
+
+`--scale` is your Windows display scaling (Settings → Display → Scale: 125% → 1.25), because screenshots are
+in physical pixels while EP Calipers reports points. `--verbose` shows what it decided on each axis.
+A file passes when it is confident and within 1%.
+
+**Results so far.** Four sample tracings (one pink MUSE grid, three grey PDF grids) all pass at 0.01% error.
+I also made 48 variants of them and checked those: zoom from 80% to 300%, small windows over part of the tracing,
+and Citrix-style JPEG compression plus blur. 45 of the 48 pass, with a worst error of 0.18%.
+The three that don't pass are the most degraded cases (a 250×180 px window, and two grey tracings JPEG-compressed
+to quality 40 at your smallest zoom); there it reports low confidence and asks for manual calibration.
+**No image produced a wrong answer at passing confidence**, and blank, noise, UI-like and trace-only images are all rejected.
+
+## 5. How it works
+
+The grid detector (`src/EcgCalipers.Core/GridDetector.cs`) is plain C# with no OpenCV, which keeps the app one small `.exe`:
+
+1. Score each pixel for "grid-ness": colour saturation for red, pink or green grids, or darkness against the paper for grey PDFs.
+   The black trace scores zero.
+2. Sum the score down each column and along each row, giving a 1D signal with a peak at every grid line.
+3. Autocorrelation gives the repeat period. It then decides whether that period is the 1 mm or the 5 mm box from the 5:1 heavy/fine pattern,
+   which takes three independent tests that must agree. Mixed evidence is treated as *ambiguous*, which falls back to manual.
+4. It fits a straight line through every heavy line's position. The slope is the large-box spacing, averaged across the whole window,
+   which is why it's more precise than placing two caliper bars by hand.
+5. The horizontal and vertical spacing must agree, because the grid is square.
+
+One large box = 200 msec and 0.5 mV at standard settings, so `pts per 1000 msec = 5 × large box`.
+
+```
+src/EcgCalipers.Core     detector, calibration, caliper model, QTc maths (no Windows dependencies)
+src/EcgCalipers.App      the WPF overlay: OverlayWindow, CaliperLayer, QtcPanel, CalibrationDialog, ScreenCapture
+tests/EcgCalipers.Tests  33 tests on QTc formulas, calibration and synthetic grids, plus any images in samples/
+tools/EcgCalipers.Bench  runs the detector over a folder of screenshots
+samples/                 your own test tracings, kept local: git-ignored so they never reach GitHub
+```
+
+QTc formulas (RR in seconds): Bazett QT/√RR · Fridericia QT/∛RR · Framingham QT + 154(1 − RR) · Hodges QT + 1.75(HR − 60).
+
+## 6. Privacy
+
+Screen captures live in memory only and are discarded after measuring. Nothing is written to disk except
+`%APPDATA%\EcgCalipers\settings.json` (window position and preferences). No network access.
+Ctrl+Shift+D copies the detector's view to the clipboard only when you ask; it may contain patient details.
+
+## 7. Not done yet / known limits
+
+- **Stage 7** (R-peak detection to pre-place the RR caliper, suggested QT end) is not built. The caliper roles are in place for it.
+- The standardisation pulse is not yet used to cross-check speed and gain; set 50 mm/s or other gains in ⚙.
+- Tested against screenshots, not yet live on MUSE. See the checklist in section 3.
+- The tests ran on Linux, and every app source file was syntax-checked there; the Windows UI itself was not compiled there.
+  If `build.cmd` reports a compile error, send me the message.
