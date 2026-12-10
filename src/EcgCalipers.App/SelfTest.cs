@@ -173,6 +173,9 @@ internal sealed class SelfTest
         Check(_overlay.Layer.Calipers.Count == 0, $"Q again removes the QTc calipers ({_overlay.Layer.Calipers.Count} left)");
         _overlay.AddTimeCaliper();
 
+        // 4b. The real toolbar Settings button and both menus, opened and clicked as a user would.
+        await CheckMenusAsync();
+
         // 5. Stress: drag calipers continuously, scroll the tracing, change zoom once, watch memory/handles/responsiveness.
         var caliper = _overlay.Layer.Calipers.FirstOrDefault();
         double baseSpan = caliper?.Span ?? 0;
@@ -245,6 +248,51 @@ internal sealed class SelfTest
         Check(gdiAtQuarter < 0 || gdiEnd - gdiAtQuarter < 25, $"GDI handles stable: {gdiAtQuarter} → {gdiEnd}");
         Check(maxDelayAfterWarmup < 1000, $"UI stayed responsive: worst stall {maxDelayAfterWarmup:0} ms during dragging (limit 1000)");
         Log($"Detections run: {_overlay.Detections}, skipped as unchanged: {_overlay.SkippedUnchanged}, last detection took {_overlay.LastDetectMs:0} ms");
+    }
+
+    private async Task CheckMenusAsync()
+    {
+        int failuresBefore = _failures.Count;
+        try
+        {
+            var button = _overlay.SettingsButton;
+            button?.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent, button));
+            await Task.Delay(600);
+            var menu = _overlay.OpenMenu;
+            Check(menu is { IsOpen: true }, "Settings menu opens from the toolbar button");
+            if (menu is not null)
+            {
+                foreach (var item in menu.Items.OfType<MenuItem>())
+                {
+                    if (item.Items.Count > 0) // choice submenus: re-pick the current choice (leaves settings unchanged)
+                    {
+                        item.IsSubmenuOpen = true;
+                        await Task.Delay(150);
+                        foreach (var choice in item.Items.OfType<MenuItem>().Where(c => c.IsChecked))
+                            choice.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, choice));
+                        item.IsSubmenuOpen = false;
+                    }
+                    else if (item.IsCheckable) // toggles: twice, so they end where they started
+                    {
+                        item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, item));
+                        item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, item));
+                    }
+                }
+                menu.IsOpen = false;
+            }
+
+            var caliper = _overlay.Layer.Calipers.FirstOrDefault();
+            if (caliper is not null)
+            {
+                _overlay.OpenCaliperMenu(caliper);
+                await Task.Delay(400);
+                Check(_overlay.OpenMenu is { IsOpen: true }, "Caliper right-click menu opens");
+                if (_overlay.OpenMenu is { } m) m.IsOpen = false;
+            }
+            await Task.Delay(300);
+        }
+        catch (Exception ex) { Fail("Menus: " + ex); }
+        Check(_failures.Count == failuresBefore, "Menus and settings items work without errors");
     }
 
     private async Task CheckSeeThroughAsync()

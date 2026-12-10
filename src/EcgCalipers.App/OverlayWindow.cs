@@ -53,6 +53,7 @@ public sealed class OverlayWindow : Window
     private bool _excludedFromCapture;        // currently excluded (permanently, if HideFromScreenshots)
     private bool _hotkeyRegistered;
     private IntPtr _hwnd;
+    private Button? _settingsButton;
 
     // Capture state, touched only by the single in-flight detection (guarded by _detecting).
     private byte[]? _captureBuffer;
@@ -71,6 +72,9 @@ public sealed class OverlayWindow : Window
     internal IntPtr Hwnd => _hwnd;
     internal TimeSpan PollInterval { get => _pollTimer.Interval; set => _pollTimer.Interval = value; }
     internal Task RedetectAsync() => DetectAsync(DetectReason.Explicit);
+    internal Button? SettingsButton => _settingsButton;
+    internal ContextMenu? OpenMenu { get; private set; }
+    internal void OpenCaliperMenu(Caliper c) => ShowCaliperMenu(c);
 
     public OverlayWindow(AppSettings settings, bool persistSettings, bool gpuRendering)
     {
@@ -182,9 +186,8 @@ public sealed class OverlayWindow : Window
 
         var right = new StackPanel { Orientation = Orientation.Horizontal };
         DockPanel.SetDock(right, Dock.Right);
-        Button? settingsButton = null;
-        settingsButton = ToolButton("⚙", "Settings", () => ShowSettingsMenu(settingsButton!));
-        right.Children.Add(settingsButton);
+        _settingsButton = ToolButton("⚙", "Settings", () => ShowSettingsMenu(_settingsButton!));
+        right.Children.Add(_settingsButton);
         right.Children.Add(ToolButton("?", "Keyboard shortcuts (F1)", ShowHelp));
         right.Children.Add(ToolButton("–", "Minimise (Ctrl+Alt+E brings it back)", () => WindowState = WindowState.Minimized));
         right.Children.Add(ToolButton("✕", "Close", Close));
@@ -526,6 +529,7 @@ public sealed class OverlayWindow : Window
         var menu = BuildCaliperMenu(c);
         menu.PlacementTarget = _layer;
         menu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+        OpenMenu = menu;
         menu.IsOpen = true;
     }
 
@@ -745,6 +749,7 @@ public sealed class OverlayWindow : Window
             _settings.GpuRendering = !_settings.GpuRendering;
             ShowBanner("Close and reopen ECG Calipers to switch drawing mode.");
         }));
+        OpenMenu = menu;
         menu.IsOpen = true;
     }
 
