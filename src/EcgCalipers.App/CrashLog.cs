@@ -20,14 +20,14 @@ internal static class CrashLog
             if (File.Exists(PathName) && new FileInfo(PathName).Length > 512 * 1024) File.Delete(PathName);
             File.AppendAllText(PathName,
                 $"===== {DateTime.Now:yyyy-MM-dd HH:mm:ss}  ({context})\n" +
-                $"{Environment()}\n" +
+                $"{Describe()}\n" +
                 $"{ex}\n\n");
         }
         catch { /* never let logging itself crash the app */ }
         return PathName;
     }
 
-    public static string Environment()
+    public static string Describe()
     {
         using var p = Process.GetCurrentProcess();
         uint gdi = NativeMethods.GetGuiResources(p.Handle, NativeMethods.GR_GDIOBJECTS);

@@ -310,7 +310,7 @@ internal sealed class SelfTest
     {
         var sb = new StringBuilder();
         sb.AppendLine($"ECG Calipers self-test: {(_failures.Count == 0 ? "PASSED" : "FAILED")}  ({_seconds} s, {CrashLog.DisplayMode})");
-        sb.AppendLine(CrashLog.Environment());
+        sb.AppendLine(CrashLog.Describe());
         sb.AppendLine();
         foreach (var p in _passes) sb.AppendLine("PASS  " + p);
         foreach (var f in _failures) sb.AppendLine("FAIL  " + f);
