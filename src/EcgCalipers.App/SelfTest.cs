@@ -182,6 +182,9 @@ internal sealed class SelfTest
         // 4b. The real toolbar Settings button and both menus, opened and clicked as a user would.
         await CheckMenusAsync();
 
+        // 4c. Move and resize the overlay hard, as a user does when fitting it over a tracing.
+        await CheckMoveResizeAsync();
+
         // 5. Stress: drag calipers continuously, scroll the tracing, change zoom once, watch memory/handles/responsiveness.
         var caliper = _overlay.Layer.Calipers.FirstOrDefault();
         double baseSpan = caliper?.Span ?? 0;
@@ -284,6 +287,50 @@ internal sealed class SelfTest
         _patternImage.Source = shown;
         await WaitUntil(() => !_overlay.CalibrationStale, TimeSpan.FromSeconds(5));
         Check(!_overlay.CalibrationStale && !_overlay.Layer.Unverified, "Grid found again: flag cleared");
+    }
+
+    private async Task CheckMoveResizeAsync()
+    {
+        int failuresBefore = _failures.Count;
+        double left = _overlay.Left, top = _overlay.Top, width = _overlay.Width, height = _overlay.Height;
+        var rng = new Random(3);
+        int steps = 0;
+        try
+        {
+            // Many small steps, like dragging an edge or the toolbar.
+            for (int i = 0; i < 240; i++, steps++)
+            {
+                _overlay.Width = 420 + 900 * (0.5 + 0.5 * Math.Sin(i * 0.11));
+                _overlay.Height = 260 + 520 * (0.5 + 0.5 * Math.Cos(i * 0.07));
+                _overlay.Left = 60 + 80 * Math.Sin(i * 0.05);
+                _overlay.Top = 40 + 60 * Math.Cos(i * 0.09);
+                await Task.Delay(12);
+            }
+            // Big jumps, including far larger than the screen and very small.
+            for (int i = 0; i < 60; i++, steps++)
+            {
+                _overlay.Width = rng.Next(360, 3900);
+                _overlay.Height = rng.Next(220, 2200);
+                _overlay.Left = rng.Next(-200, 400);
+                _overlay.Top = rng.Next(-50, 300);
+                await Task.Delay(40);
+            }
+            for (int i = 0; i < 6; i++, steps++)
+            {
+                _overlay.WindowState = WindowState.Maximized; await Task.Delay(250);
+                _overlay.WindowState = WindowState.Normal; await Task.Delay(250);
+                _overlay.WindowState = WindowState.Minimized; await Task.Delay(250);
+                _overlay.WindowState = WindowState.Normal; await Task.Delay(250);
+            }
+        }
+        catch (Exception ex) { Fail("Move/resize: " + ex); }
+        _overlay.Left = left; _overlay.Top = top; _overlay.Width = width; _overlay.Height = height;
+        await Task.Delay(1500);
+        await _overlay.RedetectAsync();
+        await WaitUntil(() => _overlay.CurrentCalibration.HasTime && !_overlay.CalibrationStale, TimeSpan.FromSeconds(6));
+        using var proc = Process.GetCurrentProcess();
+        Check(_failures.Count == failuresBefore, $"Move, resize, maximise and minimise ({steps} steps) without errors; private memory now {proc.PrivateMemorySize64 >> 20} MB");
+        Check(_overlay.CurrentCalibration.HasTime && !_overlay.CalibrationStale, "Calibration recovers after moving back");
     }
 
     private async Task CheckMenusAsync()
@@ -412,8 +459,13 @@ internal sealed class SelfTest
     private readonly StringBuilder _log = new();
     private void Log(string s) => _log.AppendLine(s);
 
+    private bool _finished;
+    internal void FinishNow() => Finish();
+
     private void Finish()
     {
+        if (_finished) return;
+        _finished = true;
         var sb = new StringBuilder();
         sb.AppendLine($"ECG Calipers self-test: {(_failures.Count == 0 ? "PASSED" : "FAILED")}  ({_seconds} s)");
         sb.AppendLine(CrashLog.Describe());

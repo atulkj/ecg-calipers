@@ -24,7 +24,9 @@ public static class Program
 
         // One instance only: a second launch just exits (Ctrl+Alt+E brings the first one back).
         using var mutex = selfTest ? null : new Mutex(true, "EcgCalipers.SingleInstance", out _);
-        if (mutex is not null && !mutex.WaitOne(0)) return 0;
+        // After an automatic restart, give the previous copy a few seconds to finish closing.
+        try { if (mutex is not null && !mutex.WaitOne(args.Contains("--restarted") ? 5000 : 0)) return 0; }
+        catch (AbandonedMutexException) { /* the previous copy died without releasing it: we own it now */ }
 
         var settings = selfTest ? new AppSettings { Left = 120, Top = 90, Width = 760, Height = 500 } : AppSettings.Load();
         // Software rendering everywhere: GPU rendering of see-through windows is a documented cause of WPF
@@ -53,16 +55,34 @@ public static class Program
         if (selfTest)
         {
             SelfTest.Current?.Fail($"Unhandled UI error: {e.Exception}");
-            if (fatal) app.Shutdown(3);
+            if (fatal) { SelfTest.Current?.FinishNow(); app.Shutdown(3); }
             return;
         }
-        string text = fatal
-            ? "ECG Calipers hit a display error and needs to close. Please reopen it.\n\n"
-            : "ECG Calipers hit an error:\n\n";
-        text += $"{e.Exception.GetType().Name}: {e.Exception.Message}\n\n" +
-                $"Details were saved to:\n{log}\n(technical details only, no patient data). Please send that file.";
+
+        // Show where it happened in the dialog itself, and put the full details on the clipboard,
+        // so a screenshot or a paste is enough to diagnose it.
+        string where = string.Join("\n", (e.Exception.StackTrace ?? "").Split('\n')
+            .Select(l => l.Trim()).Where(l => l.StartsWith("at ")).Take(5)
+            .Select(l => "  " + (l.Length > 110 ? l[..110] + "…" : l)));
+        bool copied = false;
+        try { Clipboard.SetText($"{CrashLog.Describe()}\n{e.Exception}"); copied = true; } catch { }
+
+        string text = (fatal ? "ECG Calipers hit a display error and will restart.\n\n" : "ECG Calipers hit an error:\n\n")
+            + $"{e.Exception.GetType().Name}: {e.Exception.Message}\n{where}\n\n"
+            + (copied ? "The full details are on the clipboard: paste them to whoever supports this app.\n" : "")
+            + $"They are also saved to {log}\n(technical details only, no patient data).";
         try { MessageBox.Show(text, "ECG Calipers", MessageBoxButton.OK, MessageBoxImage.Warning); }
         catch { /* the UI may be unusable after a render failure */ }
-        if (fatal) app.Shutdown(1);
+        if (!fatal) return;
+
+        // Restart, unless it has only just started (don't loop on a failure that happens at launch).
+        try
+        {
+            using var me = System.Diagnostics.Process.GetCurrentProcess();
+            if ((DateTime.Now - me.StartTime).TotalSeconds > 20 && Environment.ProcessPath is { } exe)
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, "--restarted") { UseShellExecute = false });
+        }
+        catch { }
+        app.Shutdown(1);
     }
 }
