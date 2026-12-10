@@ -8,11 +8,16 @@
     <RootNamespace>EcgCalipers.App</RootNamespace>
     <StartupObject>EcgCalipers.App.Program</StartupObject>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- Embedded in the .exe: Explorer, the taskbar pin and Alt+Tab all use it. Drawn by tools/icon/make_icon.py. -->
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Version>0.1.0</Version>
     <Product>ECG Calipers</Product>
     <DebugType>embedded</DebugType>
   </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="app.ico" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\EcgCalipers.Core\EcgCalipers.Core.csproj" />
   </ItemGroup>

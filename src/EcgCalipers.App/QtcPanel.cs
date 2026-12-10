@@ -60,12 +60,12 @@ public sealed class QtcPanel : Border
         Child = stack;
     }
 
-    public void Update(QtcReadout? r, QtcFormula preferred)
+    public void Update(QtcReadout? r, QtcFormula preferred, string? emptyReason = null)
     {
         if (r is null)
         {
             _rr.Text = _hr.Text = _qt.Text = "–";
-            _headName.Text = "Not calibrated";
+            _headName.Text = emptyReason ?? "Not calibrated";
             _headValue.Text = "–";
             _others.Visibility = Visibility.Collapsed;
             return;
